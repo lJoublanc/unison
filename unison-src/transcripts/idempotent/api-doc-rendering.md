@@ -4,6 +4,12 @@
 > builtins.mergeio
 ```
 
+``` ucm :hide
+> load unison-src/transcripts-using-base/doc-provider.u
+
+> add
+```
+
 ``` unison :hide
 structural type Maybe a = Nothing | Just a
 otherTerm = "text"
@@ -16,7 +22,8 @@ This doc should be embedded.
 
 }}
 
-{{
+term.doc : Doc2
+term.doc = {{
 # Heading
 
 ## Heading 2
@@ -233,7 +240,7 @@ RESPONSE:
               "termDocs": [
                   [
                       "doc",
-                      "#kjfaflbrgl89j2uq4ruubejakm6s02cp3m61ufu7rv7tkbd4nmkvcn1fciue53v0msir9t7ds111ab9er8qfa06gsa9ddfrdfgc99mo",
+                      "#c970h6rk8kf201srl0jtq9vgu424ef57qcnrvs2i1m1rc1kka1jqpvu7me3pomonpjok0sltllrloj342qj0i77m623bcvr2upm6358",
                       {
                           "contents": [
                               {

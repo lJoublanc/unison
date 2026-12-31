@@ -1,4 +1,5 @@
 
+basicFormatting : Doc2
 basicFormatting = {{
   # Basic formatting
   
@@ -23,6 +24,7 @@ basicFormatting = {{
     __Next up:__ {lists}
 }}
 
+lists : Doc2
 lists = {{
 
 # Lists
@@ -125,6 +127,7 @@ You can include typechecked code snippets inline, for instance:
   equivalent to {{ docExample 1 '(x -> sqr x) }}.
 }}
 
+nonUnisonCodeBlocks : Doc2
 nonUnisonCodeBlocks = {{
 
 ## Non-Unison code blocks 
@@ -154,6 +157,7 @@ def reverse[A](xs: List[A]) =
 ```
 }}
 
+otherElements : Doc2
 otherElements = {{
 
 There are also asides, callouts, tables, tooltips, and more.
@@ -190,6 +194,7 @@ This is an aside. {{ docAside {{ Some extra detail that doesn't belong in main t
 
 }}
 
+doc.guide : Doc2
 doc.guide = {{
 
 # Unison computable documentation

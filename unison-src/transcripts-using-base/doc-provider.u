@@ -1,0 +1,2295 @@
+-- Doc2 literal provider source (phase 3 of the Doc-to-Literal
+-- migration, issue lJoublanc/unison#34): the parseExpression half
+-- of a Doc2 literal provider, written against @rlmark/parsing
+-- 3.0.0. Load with: builtins.mergeio, then load this file, then add.
+-- (In transcripts-using-base the _base.md prelude has already run
+-- builtins.mergeio and loaded base.u; loading this file after that
+-- prelude also works.)
+--
+-- The first section vendors the subset of @rlmark/parsing 3.0.0
+-- that the provider uses, extracted from the copy pulled into
+-- tlm-doc-codebase for inspection (Parse, CharQuery and Position at
+-- the scratch root; version 3.0.0 per the plan). The vendored text
+-- is the library's own definitions with these adaptations, needed
+-- because transcripts run in mergeio-only codebases without the
+-- full @unison/base library the library was written against:
+--   * doc-comment terms, tests, debug/Stream support, scope, and
+--     combinators the provider does not use are omitted;
+--   * Parse.run is the library's run.impl handler with the Stream
+--     debug plumbing removed (behaviour is otherwise identical);
+--   * CharQuery.toPattern is rewritten over the builtin Pattern
+--     foreigns instead of base helpers (List.Nonempty, foldRight,
+--     Nat.rangeClosed, data.List.map);
+--   * Parse.takePattern, Parse.takeWhile and Parse.endOfString have
+--     their base-library helpers (List.head/Optional.getOrElse,
+--     isLeft, a doc-literal example) replaced by direct matches.
+-- Everything else is copied verbatim, including builtin.-qualified
+-- references, which resolve in both environments.
+--
+-- The second section is the provider itself: Doc2.provider plus
+-- docp-prefixed helpers. formatExpression declines (Pretty.empty),
+-- so stored documents keep printing through the built-in
+-- prettyDoc2_ until phase 4. Fences are pass-through shapes (plan
+-- section 4): a latex fence becomes
+-- Special (EmbedInline (Any (LaTeXInline body))) and every other
+-- language (including mermaid) becomes CodeBlock lang body, with
+-- no ability forwarding yet.
+--
+-- Vendored subset of @rlmark/parsing 3.0.0 (see the header of doc-provider.u).
+
+structural type Position = Position Nat
+
+Position.increment : Position -> Nat -> Position
+Position.increment p n =
+  use builtin.Nat +
+  (Position m) = p
+  Position (m + n)
+
+Position.n : Position -> Nat
+Position.n = cases Position n -> n
+
+type Parse.CharQuery
+  = OneOf builtin.Text
+  | Ranges [(builtin.Char, builtin.Char)]
+
+
+parseCharRangePattern : [(Char, Char)] -> builtin.Pattern builtin.Text
+parseCharRangePattern ranges =
+  match ranges with
+    [] -> builtin.Text.patterns.literal ""
+    (a, b) +: [] -> builtin.Text.patterns.charRange a b
+    (a, b) +: rest -> builtin.Pattern.or (builtin.Text.patterns.charRange a b) (parseCharRangePattern rest)
+
+CharQuery.toPattern : CharQuery -> builtin.Pattern builtin.Text
+CharQuery.toPattern = cases
+  OneOf text -> builtin.Pattern.many.corrected (builtin.Text.patterns.charIn (builtin.Text.toCharList text))
+  Ranges ranges -> builtin.Pattern.many.corrected (parseCharRangePattern ranges)
+
+type Parse.Error customError
+  = Error.Expected builtin.Text Position
+  | ExpectedCharQuery CharQuery Position
+  | ExpectedPatternMatch Position
+  | In builtin.Text Position (Error customError)
+  | NotEnough builtin.Nat Position
+  | UserDefined customError
+
+
+ability Parse err where
+  _unmark : Nat ->{Parse err} ()
+  _reset : Nat ->{Parse err} ()
+  fail : Error err ->{Parse err} x
+  labels : {Parse err} [Text]
+  offset : {Parse err} Nat
+  _mark : {Parse err} Nat
+  tryPattern : builtin.Pattern Text ->{Parse err} Either (Error err) [Text]
+  trySkip : Nat ->{Parse err} Either (Error err) ()
+  tryTake : Nat ->{Parse err} Either (Error err) Text
+  tryText : Text ->{Parse err} Either (Error err) ()
+
+Parse.run : '{g, Parse err} a -> builtin.Text ->{g} builtin.Either (Error err) a
+Parse.run parse input =
+  use Position increment
+  use Universal <= ==
+  use builtin List.take Text Text.drop Text.size Text.take
+  use builtin.Either Left Right
+  use builtin.List :+
+  use builtin.Optional None Some
+  h :
+    Text
+    -> Position
+    -> [(Text, Position)]
+    -> builtin.Request {Parse err} a
+    -> builtin.Either (Error err) a
+  h rem pos marks = cases
+    { Parse.tryTake n -> resume } ->
+      use builtin.Text size
+      a = Text.take n rem
+      if size a == n then
+        rem' = Text.drop n rem
+        handle resume (Right a) with h rem' (increment pos (size a)) marks
+      else handle resume (Left (NotEnough n pos)) with h rem pos marks
+    { trySkip n -> resume } ->
+      use builtin.Text size
+      after = Text.drop n rem
+      numDropped = Nat.drop (size rem) (size after)
+      if numDropped == n then
+        rem' = Text.drop n rem
+        handle resume Right() with h rem' (increment pos numDropped) marks
+      else handle resume (Left (NotEnough n pos)) with h rem pos marks
+    { tryText t -> resume } ->
+      use builtin.Text size
+      startsWith : Text -> Text -> builtin.Boolean
+      startsWith target longerString =
+        size target <= size longerString
+          && Text.take (size target) longerString == target
+      if builtin.Boolean.not (startsWith t rem) then
+        handle resume (Left (Expected t pos)) with h rem pos marks
+      else
+        st = size t
+        rem' = Text.drop st rem
+        handle resume Right() with h rem' (increment pos st) marks
+    { Parse.fail err -> _ } -> Left err
+    { Parse.offset -> resume } ->
+      handle resume (Position.n pos) with h rem pos marks
+    { tryPattern pattern -> resume } ->
+      use builtin.Text size
+      runPattern = builtin.Pattern.run pattern rem
+      match runPattern with
+        Some (captured, rem') ->
+          initialRem = size rem
+          diff = Nat.drop initialRem (size rem')
+          handle resume (Right captured) with h rem' (increment pos diff) marks
+        None ->
+          handle resume (Left (ExpectedPatternMatch pos)) with h rem pos marks
+    { _mark -> resume } ->
+      handle resume (builtin.List.size marks)
+      with h rem pos (marks :+ (rem, pos))
+    { _unmark n -> resume } ->
+      updateMarks = List.take n marks
+      handle resume() with h rem pos updateMarks
+    { _reset n -> resume } ->
+      match builtin.List.at n marks with
+        None            -> builtin.bug ("invalid mark:", n, marks, pos, rem)
+        Some (rem, pos) ->
+          handle resume() with h rem pos (List.take n marks)
+    { labels -> resume } -> handle resume [] with h rem pos marks
+    { a } -> Right a
+  handle parse() with h input (Position 0) []
+
+Parse.Error.toText : Error err -> builtin.Text
+Parse.Error.toText = cases
+  Expected txt (Position pos) ->
+    "PARSE ERROR: I expected a '"
+      builtin.Text.++ txt
+      builtin.Text.++ "' at position "
+      builtin.Text.++ builtin.Nat.toText pos
+  ExpectedPatternMatch (Position pos) ->
+    "PARSE ERROR: I expected a pattern match at position "
+      builtin.Text.++ builtin.Nat.toText pos
+  ExpectedCharQuery charQuery (Position pos) ->
+    "PARSE ERROR: I expected a character query at position "
+      builtin.Text.++ builtin.Nat.toText pos
+  In txt (Position pos) customError ->
+    "PARSE ERROR: '"
+      builtin.Text.++ txt
+      builtin.Text.++ "' at position "
+      builtin.Text.++ builtin.Nat.toText pos
+  NotEnough nat (Position pos) ->
+    "PARSE ERROR: Not enough input at position "
+      builtin.Text.++ builtin.Nat.toText pos
+  UserDefined customError -> "PARSE ERROR: User Definied Error"
+
+
+Parse.failHere : (Position -> Error e) ->{Parse e} x
+Parse.failHere e = Parse.fail (e (Position Parse.offset))
+
+
+Parse.atomic : '{g, Parse err} a -> '{g, Parse err} a
+Parse.atomic parser = do
+  n = _mark
+  match try! parser with
+    builtin.Either.Left e  ->
+      _reset n
+      Parse.fail e
+    builtin.Either.Right r ->
+      _unmark n
+      r
+
+
+Parse.atomic! : '{g, Parse err} a ->{g, Parse err} a
+Parse.atomic! parser =
+  res = atomic parser ()
+  res
+
+
+Parse.try! : '{g, Parse err} a ->{g, Parse err} builtin.Either (Error err) a
+Parse.try! p =
+  use Parse offset tryTake
+  go :
+    builtin.Request {g, Parse err} a
+    ->{g, Parse err} builtin.Either (Error err) a
+  go = cases
+    { a }                   -> builtin.Either.Right a
+    { Parse.fail err -> k } -> builtin.Either.Left err
+    { labels -> k }         ->
+      r = labels
+      handle k r with go
+    { offset -> k }         ->
+      r = offset
+      handle k r with go
+    { tryText q -> k }      ->
+      r = tryText q
+      handle k r with go
+    { tryTake q -> k }      ->
+      r = tryTake q
+      handle k r with go
+    { trySkip q -> k }      ->
+      r = trySkip q
+      handle k r with go
+    { tryPattern p -> k }   ->
+      r = tryPattern p
+      handle k r with go
+    { _mark -> k }          ->
+      r = _mark
+      handle k r with go
+    { _unmark i -> k }      ->
+      r = _unmark i
+      handle k r with go
+    { _reset i -> k }       ->
+      r = _reset i
+      handle k r with go
+  handle p() with go
+
+
+Parse.try : '{g, Parse err} a -> '{g, Parse err} builtin.Either (Error err) a
+Parse.try p = do try! p
+
+
+Parse.lookAhead : '{g, Parse e} a -> '{g, Parse e} a
+Parse.lookAhead parser = do
+  n = _mark
+  match try! parser with
+    builtin.Either.Left e  ->
+      _reset n
+      Parse.fail e
+    builtin.Either.Right r ->
+      _reset n
+      r
+
+
+Parse.or : '{g, Parse e} a -> '{g, Parse e} a -> '{g, Parse e} a
+Parse.or p1 p2 _ =
+  use Parse offset
+  use Universal ==
+  o1 = offset
+  match try! p1 with
+    builtin.Either.Left e  -> if offset == o1 then p2() else Parse.fail e
+    builtin.Either.Right a -> a
+
+
+Parse.or! : '{g, Parse e} t -> '{g, Parse e} t ->{g, Parse e} t
+Parse.or! p1 p2 = Parse.or p1 p2 ()
+
+
+Parse.optional : '{g, Parse e} a -> '{g, Parse e} builtin.Optional a
+Parse.optional parseA = 
+  Parse.or (do builtin.Optional.Some parseA()) do builtin.Optional.None
+
+
+Parse.optional! : '{g, Parse e} o ->{g, Parse e} builtin.Optional o
+Parse.optional! p1 = 
+  or! (do builtin.Optional.Some p1()) do builtin.Optional.None
+
+
+Parse.many : '{g, Parse e} a -> '{g, Parse e} [a]
+Parse.many pa _ =
+  use builtin.List :+
+  go : [a] ->{g, Parse e} [a]
+  go acc = match Parse.optional! pa with
+    builtin.Optional.Some a -> go (acc :+ a)
+    builtin.Optional.None   -> acc
+  go []
+
+
+Parse.many! : '{g, Parse e} t ->{g, Parse e} [t]
+Parse.many! pa = Parse.many pa ()
+
+
+Parse.many1 : '{g, Parse e} a -> '{g, Parse e} [a]
+Parse.many1 pa = do
+  use builtin.List +:
+  parseA = pa()
+  parseA +: Parse.or (Parse.many1 pa) (do []) ()
+
+
+Parse.many1! : '{g, Parse e} a ->{g, Parse e} [a]
+Parse.many1! pa = many1 pa ()
+
+
+Parse.reraise! : '{g, Parse e} builtin.Either (Error e) a ->{g, Parse e} a
+Parse.reraise! p = match p() with
+  builtin.Either.Left e  -> Parse.fail e
+  builtin.Either.Right a -> a
+
+
+Parse.text! : builtin.Text ->{Parse e} ()
+Parse.text! input = reraise! do tryText input
+
+
+Parse.text : builtin.Text -> '{Parse e} ()
+Parse.text input = do text! input
+
+
+Parse.literal : builtin.Text ->{Parse e} builtin.Text
+Parse.literal t =
+  text! t
+  t
+
+
+Parse.take! : builtin.Nat ->{Parse e} builtin.Text
+Parse.take! n = reraise! do Parse.tryTake n
+
+
+Parse.take : builtin.Nat -> '{Parse e} builtin.Text
+Parse.take n = do Parse.take! n
+
+
+Parse.takePattern : builtin.Pattern builtin.Text ->{Parse err} builtin.Text
+Parse.takePattern p =
+  captured : builtin.Pattern builtin.Text
+  captured = builtin.Pattern.capture p
+  matches : [builtin.Text]
+  matches = Parse.reraise! do Parse.tryPattern captured
+  match matches with
+    [] -> Parse.failHere ExpectedPatternMatch
+    h +: _ -> h
+
+Parse.takeWhile : CharQuery ->{Parse err} builtin.Text
+Parse.takeWhile charQ =
+  pattern = CharQuery.toPattern charQ
+  match Parse.optional! do Parse.takePattern pattern with
+    builtin.Optional.Some t -> t
+    builtin.Optional.None -> ""
+
+Parse.takeWhile1 : CharQuery -> '{Parse e} builtin.Text
+Parse.takeWhile1 q =
+  do
+    use Parse offset
+    use Universal ==
+    initialOffset = offset
+    result = Parse.takeWhile q
+    finalOffset = offset
+    if initialOffset == finalOffset then
+      Parse.fail (ExpectedCharQuery q (Position initialOffset))
+    else result
+
+
+Parse.endOfString : '{Parse err} ()
+Parse.endOfString = Parse.atomic do
+  posMarker = Parse.offset
+  match Parse.tryTake 1 with
+    builtin.Either.Left _ -> ()
+    builtin.Either.Right _ -> Parse.fail (Expected "End of string" (Position posMarker))
+-- Doc2 literal provider (parse half, phase 3 of the Doc-to-Literal
+-- migration), continued in doc-provider.u with a vendored subset of
+-- @rlmark/parsing 3.0.0 above this section. Helper names carry the
+-- docp prefix so this file can be loaded after builtins.mergeio (and
+-- after transcripts-using-base/base.u) without name collisions. The
+-- handler itself is Doc2.provider: its second-last name segment is
+-- Doc2, which is what scanTypedHandler searches for.
+
+-- Pure helpers on [Char]. Offsets are Char indexes into the body,
+-- matching Text.take/Text.drop counting and Parse.offset.
+
+docpLen : [a] -> Nat
+docpLen xs =
+  match xs with
+    [] -> 0
+    _ +: rest -> 1 Nat.+ docpLen rest
+
+docpNot : Boolean -> Boolean
+docpNot b =
+  match b with
+    true -> false
+    false -> true
+
+docpReverse : [a] -> [a]
+docpReverse xs = docpReverseGo xs []
+
+docpReverseGo : [a] -> [a] -> [a]
+docpReverseGo xs acc =
+  match xs with
+    [] -> acc
+    y +: ys -> docpReverseGo ys (y +: acc)
+
+docpAppend : [a] -> [a] -> [a]
+docpAppend xs ys =
+  match xs with
+    [] -> ys
+    h +: rest -> h +: docpAppend rest ys
+
+docpDropChars : Nat -> [Char] -> [Char]
+docpDropChars n chars =
+  match n with
+    0 -> chars
+    _ ->
+      match chars with
+        [] -> []
+        _ +: rest -> docpDropChars (Nat.drop n 1) rest
+
+docpTakeChars : Nat -> [Char] -> [Char]
+docpTakeChars n chars =
+  match n with
+    0 -> []
+    _ ->
+      match chars with
+        [] -> []
+        c +: rest -> c +: docpTakeChars (Nat.drop n 1) rest
+
+docpSubChars : [Char] -> Nat -> Nat -> [Char]
+docpSubChars chars start end =
+  docpTakeChars (Nat.drop end start) (docpDropChars start chars)
+
+docpStartsWith : [Char] -> [Char] -> Boolean
+docpStartsWith chars needle =
+  match needle with
+    [] -> true
+    n +: rest ->
+      match chars with
+        [] -> false
+        c +: cs -> if c == n then docpStartsWith cs rest else false
+
+docpStartsAt : [Char] -> Nat -> [Char] -> Boolean
+docpStartsAt chars at needle =
+  docpStartsWith (docpDropChars at chars) needle
+
+docpFindSub : [Char] -> Nat -> [Char] -> Optional Nat
+docpFindSub chars from needle =
+  docpFindSubGo (docpDropChars from chars) from needle
+
+docpFindSubGo : [Char] -> Nat -> [Char] -> Optional Nat
+docpFindSubGo chars at needle =
+  match chars with
+    [] -> None
+    _ +: rest ->
+      if docpStartsWith chars needle
+        then Some at
+        else docpFindSubGo rest (at Nat.+ 1) needle
+
+docpIsSpaceChar : Char -> Boolean
+docpIsSpaceChar c =
+  n = Char.toNat c
+  n == 32 || n == 9 || n == 10 || n == 13 || n == 11 || n == 12
+    || n == 133 || n == 160 || n == 5760 || n == 8232 || n == 8233
+    || n == 8239 || n == 8287 || n == 12288
+    || (n >= 8192 && n <= 8202)
+
+docpIsDigitChar : Char -> Boolean
+docpIsDigitChar c =
+  n = Char.toNat c
+  n >= 48 && n <= 57
+
+docpIsLetterChar : Char -> Boolean
+docpIsLetterChar c =
+  n = Char.toNat c
+  (n >= 65 && n <= 90) || (n >= 97 && n <= 122) || n >= 128
+
+docpAllSpace : [Char] -> Boolean
+docpAllSpace chars =
+  match chars with
+    [] -> true
+    c +: rest -> if docpIsSpaceChar c then docpAllSpace rest else false
+
+docpCountNewlines : [Char] -> Nat
+docpCountNewlines chars =
+  match chars with
+    [] -> 0
+    c +: rest ->
+      if c == ?\n then 1 Nat.+ docpCountNewlines rest else docpCountNewlines rest
+
+docpSplitFirstNewline : [Char] -> Optional ([Char], [Char])
+docpSplitFirstNewline chars = docpSplitFirstNewlineGo chars []
+
+docpSplitFirstNewlineGo : [Char] -> [Char] -> Optional ([Char], [Char])
+docpSplitFirstNewlineGo chars acc =
+  match chars with
+    [] -> None
+    c +: rest ->
+      if c == ?\n
+        then Some (docpReverse acc, rest)
+        else docpSplitFirstNewlineGo rest (c +: acc)
+
+docpSplitLastNewline : [Char] -> Optional ([Char], [Char])
+docpSplitLastNewline chars =
+  match docpSplitFirstNewline (docpReverse chars) with
+    None -> None
+    Some (suffixRev, beforeRev) ->
+      Some (docpReverse beforeRev, docpReverse suffixRev)
+
+docpLines : [Char] -> [[Char]]
+docpLines chars =
+  match chars with
+    [] -> []
+    _ -> docpLinesGo chars []
+
+docpLinesGo : [Char] -> [[Char]] -> [[Char]]
+docpLinesGo chars acc =
+  match docpSplitFirstNewline chars with
+    None -> docpReverse (chars +: acc)
+    Some (line, after) ->
+      match after with
+        [] -> docpReverse (line +: acc)
+        _ -> docpLinesGo after (line +: acc)
+
+docpJoinCharLines : [[Char]] -> [Char]
+docpJoinCharLines lines =
+  match lines with
+    [] -> []
+    [line] -> line
+    line +: rest -> docpAppend line (?\n +: docpJoinCharLines rest)
+
+docpTrimAroundDelimiters : Text -> Text
+docpTrimAroundDelimiters t =
+  chars = Text.toCharList t
+  step1 =
+    match docpSplitFirstNewline chars with
+      None -> if docpAllSpace chars then [] else chars
+      Some (prefix, after) -> if docpAllSpace prefix then after else chars
+  step2 =
+    match docpSplitLastNewline step1 with
+      None -> step1
+      Some (before, after) ->
+        match after with
+          [] -> step1
+          _ -> if docpAllSpace after then before else step1
+  Text.fromCharList step2
+
+docpRepeatChar : Nat -> Char -> [Char]
+docpRepeatChar n c =
+  match n with
+    0 -> []
+    _ -> c +: docpRepeatChar (Nat.drop n 1) c
+
+docpStripIndentLine : Nat -> [Char] -> Optional [Char]
+docpStripIndentLine n line =
+  if docpStartsWith line (docpRepeatChar n ?\s)
+    then Some (docpDropChars n line)
+    else if docpAllSpace line then Some [] else None
+
+docpTrimIndent : Nat -> Text -> Text
+docpTrimIndent n t =
+  lines = docpLines (Text.toCharList t)
+  match docpTrimIndentLines n lines with
+    None -> t
+    Some trimmed -> Text.fromCharList (docpJoinCharLines trimmed)
+
+docpTrimIndentLines : Nat -> [[Char]] -> Optional [[Char]]
+docpTrimIndentLines n lines =
+  match lines with
+    [] -> Some []
+    line +: rest ->
+      match docpStripIndentLine n line with
+        None -> None
+        Some stripped ->
+          match docpTrimIndentLines n rest with
+            None -> None
+            Some trimmedRest -> Some (stripped +: trimmedRest)
+
+docpSkipIndent : Nat -> [Char] -> [Char]
+docpSkipIndent col chars =
+  match col with
+    0 -> chars
+    _ ->
+      match chars with
+        [] -> []
+        c +: rest ->
+          if c == ?\t
+            then if col < 8 then chars else docpSkipIndent (Nat.drop col 8) rest
+            else if docpIsSkippableSpace c then docpSkipIndent (Nat.drop col 1) rest
+            else chars
+
+docpIsSkippableSpace : Char -> Boolean
+docpIsSkippableSpace c =
+  n = Char.toNat c
+  n == 32 || n == 160 || n == 5760 || n == 8239 || n == 8287 || n == 12288 || (n >= 8192 && n <= 8202)
+
+docpUncolumn : Nat -> Text -> Text
+docpUncolumn col t =
+  lines = docpLines (Text.toCharList t)
+  Text.fromCharList (docpJoinCharLines (docpMapLines col lines))
+
+docpMapLines : Nat -> [[Char]] -> [[Char]]
+docpMapLines col lines =
+  match lines with
+    [] -> []
+    line +: rest -> docpSkipIndent col line +: docpMapLines col rest
+
+type DocCtx = DocCtx [Char] [Nat]
+
+type DocErr = DocErr Nat Nat Text
+
+docpCtxFrom : Text -> DocCtx
+docpCtxFrom body =
+  chars = Text.toCharList body
+  DocCtx chars (docpLineStarts chars 0 [0])
+
+docpLineStarts : [Char] -> Nat -> [Nat] -> [Nat]
+docpLineStarts chars i acc =
+  match chars with
+    [] -> docpReverse acc
+    c +: rest ->
+      if c == ?\n
+        then docpLineStarts rest (i Nat.+ 1) ((i Nat.+ 1) +: acc)
+        else docpLineStarts rest (i Nat.+ 1) acc
+
+docpCtxChars : DocCtx -> [Char]
+docpCtxChars ctx =
+  match ctx with
+    DocCtx chars _starts -> chars
+
+docpCtxLen : DocCtx -> Nat
+docpCtxLen ctx = docpLen (docpCtxChars ctx)
+
+docpColumnAt : DocCtx -> Nat -> Nat
+docpColumnAt ctx off =
+  match ctx with
+    DocCtx _chars starts -> (Nat.drop off (docpLastStartGo starts off 0)) Nat.+ 1
+
+docpLastStartGo : [Nat] -> Nat -> Nat -> Nat
+docpLastStartGo starts off best =
+  match starts with
+    [] -> best
+    s +: rest -> if s <= off then docpLastStartGo rest off s else best
+
+-- Balanced-code scanners: find the matching close for a transclusion
+-- (pair mode, tracking {{ }} pairs) or a single-brace form (@eval{...}),
+-- skipping string and char literals and both comment forms.
+
+docpScanNormal : Boolean -> [Char] -> Nat -> Nat -> Optional Nat
+docpScanNormal pairMode chars i depth =
+  match chars with
+    [] -> None
+    c1 +: rest1 ->
+      if c1 == ?{
+        then docpScanBrace pairMode rest1 i depth
+        else
+          if c1 == ?}
+            then docpScanCloseBrace pairMode rest1 i depth
+            else
+              if c1 == ?\"
+                then docpScanString pairMode rest1 (i Nat.+ 1) depth
+                else
+                  if c1 == ??
+                    then docpScanAfterCharLit pairMode rest1 i depth
+                    else
+                      if c1 == ?-
+                        then docpScanDash pairMode rest1 i depth
+                        else docpScanNormal pairMode rest1 (i Nat.+ 1) depth
+
+docpScanBrace : Boolean -> [Char] -> Nat -> Nat -> Optional Nat
+docpScanBrace pairMode rest1 i depth =
+  match rest1 with
+    [] -> None
+    c2 +: rest2 ->
+      if c2 == ?-
+        then docpScanBlock pairMode rest2 (i Nat.+ 2) depth 1
+        else
+          if pairMode
+            then
+              if c2 == ?{
+                then docpScanNormal pairMode rest2 (i Nat.+ 2) (depth Nat.+ 1)
+                else docpScanNormal pairMode rest1 (i Nat.+ 1) depth
+            else docpScanNormal pairMode rest1 (i Nat.+ 1) (depth Nat.+ 1)
+
+docpScanCloseBrace : Boolean -> [Char] -> Nat -> Nat -> Optional Nat
+docpScanCloseBrace pairMode rest1 i depth =
+  match rest1 with
+    [] ->
+      if pairMode
+        then None
+        else
+          if depth == 1
+            then Some i
+            else None
+    c2 +: rest2 ->
+      if pairMode
+        then
+          if c2 == ?}
+            then
+              if depth == 1
+                then Some i
+                else docpScanNormal pairMode rest2 (i Nat.+ 2) (Nat.drop depth 1)
+            else docpScanNormal pairMode rest1 (i Nat.+ 1) depth
+        else
+          if depth == 1
+            then Some i
+            else docpScanNormal pairMode rest1 (i Nat.+ 1) (Nat.drop depth 1)
+
+docpScanAfterCharLit : Boolean -> [Char] -> Nat -> Nat -> Optional Nat
+docpScanAfterCharLit pairMode rest1 i depth =
+  _tag = "after char literal"
+  match rest1 with
+    [] -> None
+    _c2 +: rest2 -> docpScanNormal pairMode rest2 (i Nat.+ 2) depth
+
+docpScanDash : Boolean -> [Char] -> Nat -> Nat -> Optional Nat
+docpScanDash pairMode rest1 i depth =
+  match rest1 with
+    [] -> None
+    c2 +: rest2 ->
+      if c2 == ?-
+        then docpScanLine pairMode rest2 (i Nat.+ 2) depth
+        else docpScanNormal pairMode rest1 (i Nat.+ 1) depth
+
+docpScanString : Boolean -> [Char] -> Nat -> Nat -> Optional Nat
+docpScanString pairMode chars i depth =
+  match chars with
+    [] -> None
+    c1 +: rest1 ->
+      if c1 == ?\\
+        then docpScanStringEscape pairMode rest1 i depth
+        else
+          if c1 == ?\"
+            then docpScanNormal pairMode rest1 (i Nat.+ 1) depth
+            else docpScanString pairMode rest1 (i Nat.+ 1) depth
+
+docpScanStringEscape : Boolean -> [Char] -> Nat -> Nat -> Optional Nat
+docpScanStringEscape pairMode rest1 i depth =
+  _tag = "string escape"
+  match rest1 with
+    [] -> None
+    _c2 +: rest2 -> docpScanString pairMode rest2 (i Nat.+ 2) depth
+
+docpScanLine : Boolean -> [Char] -> Nat -> Nat -> Optional Nat
+docpScanLine pairMode chars i depth =
+  match chars with
+    [] -> None
+    c1 +: rest1 ->
+      if c1 == ?\n
+        then docpScanNormal pairMode rest1 (i Nat.+ 1) depth
+        else docpScanLine pairMode rest1 (i Nat.+ 1) depth
+
+docpScanBlock : Boolean -> [Char] -> Nat -> Nat -> Nat -> Optional Nat
+docpScanBlock pairMode chars i depth commentDepth =
+  match chars with
+    [] -> None
+    c1 +: rest1 ->
+      if c1 == ?{
+        then docpScanBlockBrace pairMode rest1 i depth commentDepth
+        else
+          if c1 == ?-
+            then docpScanBlockDash pairMode rest1 i depth commentDepth
+            else docpScanBlock pairMode rest1 (i Nat.+ 1) depth commentDepth
+
+docpScanBlockBrace : Boolean -> [Char] -> Nat -> Nat -> Nat -> Optional Nat
+docpScanBlockBrace pairMode rest1 i depth commentDepth =
+  match rest1 with
+    [] -> None
+    c2 +: rest2 ->
+      if c2 == ?-
+        then docpScanBlock pairMode rest2 (i Nat.+ 2) depth (commentDepth Nat.+ 1)
+        else docpScanBlock pairMode rest1 (i Nat.+ 1) depth commentDepth
+
+docpScanBlockDash : Boolean -> [Char] -> Nat -> Nat -> Nat -> Optional Nat
+docpScanBlockDash pairMode rest1 i depth commentDepth =
+  match rest1 with
+    [] -> None
+    c2 +: rest2 ->
+      if c2 == ?}
+        then docpScanBlockEnd pairMode rest2 i depth commentDepth
+        else docpScanBlock pairMode rest1 (i Nat.+ 1) depth commentDepth
+
+docpScanBlockEnd : Boolean -> [Char] -> Nat -> Nat -> Nat -> Optional Nat
+docpScanBlockEnd pairMode rest2 i depth commentDepth =
+  if commentDepth == 1
+    then docpScanNormal pairMode rest2 (i Nat.+ 2) depth
+    else docpScanBlock pairMode rest2 (i Nat.+ 2) depth (Nat.drop commentDepth 1)
+
+docpTranscludeEnd : DocCtx -> Nat -> Optional Nat
+docpTranscludeEnd ctx start =
+  docpScanNormal true (docpDropChars start (docpCtxChars ctx)) start 1
+
+docpBraceEnd : DocCtx -> Nat -> Optional Nat
+docpBraceEnd ctx start =
+  docpScanNormal false (docpDropChars start (docpCtxChars ctx)) start 1
+
+-- Proto-expansion helpers. Each $unison template lives in its own
+-- helper function (the sandbox ANF shape used by the fmt provider).
+
+docpEmptyFrees : Set meta.Name
+docpEmptyFrees = Set.Set Map.Tip
+
+docpTextProto : Text -> meta.Term meta.TermF
+docpTextProto t = $unison{{ $s{{t}} }}
+
+docpNatProto : Nat -> meta.Term meta.TermF
+docpNatProto n =
+  meta.Term.Term docpEmptyFrees (meta.ABT.Tm (meta.TermF.Lit (meta.Literal.LitNat n)))
+
+docpRefTy : Text -> meta.Term meta.TypeF
+docpRefTy name =
+  meta.Term.Term docpEmptyFrees (meta.ABT.Tm (meta.TypeF.Ref (meta.Reference.ReferenceBuiltin name)))
+
+-- The forall wrapper keeps the Link.Type splice mode (the compiler
+-- strips foralls when inferring the mode) while making the splice
+-- "unconstrained", so it stays unannotated: an annotation would
+-- wrap the typeLink node and break TermPrinter/Server pattern
+-- matches (TypeLink') that expect the plain built-in shape.
+docpRefTypeTy : meta.Term meta.TypeF
+docpRefTypeTy =
+  meta.Term.Term docpEmptyFrees
+    (meta.ABT.Tm (meta.TypeF.Forall
+      (meta.Term.Term docpEmptyFrees (meta.ABT.Abs (meta.Name.Name "a") (docpRefTy "Link.Type")))))
+
+docpFreshTy : meta.Term meta.TypeF
+docpFreshTy =
+  meta.Term.Term docpEmptyFrees
+    (meta.ABT.Tm (meta.TypeF.Forall
+      (meta.Term.Term docpEmptyFrees (meta.ABT.Abs (meta.Name.Name "a")
+        (meta.Term.Term docpEmptyFrees (meta.ABT.Var (meta.Name.Name "a")))))))
+
+docpBlockFreshTy : meta.Term meta.TypeF
+docpBlockFreshTy =
+  varTy = meta.Term.Term docpEmptyFrees (meta.ABT.Var (meta.Name.Name "a"))
+  blockTy = meta.Term.Term docpEmptyFrees (meta.ABT.Tm (meta.TypeF.App (docpRefTy "literal.BlockTerm") varTy))
+  meta.Term.Term docpEmptyFrees
+    (meta.ABT.Tm (meta.TypeF.Forall
+      (meta.Term.Term docpEmptyFrees (meta.ABT.Abs (meta.Name.Name "a") blockTy))))
+
+docpSpliceProto : Nat -> Nat -> meta.Term meta.TypeF -> meta.Term meta.TermF
+docpSpliceProto start end expected =
+  $unison{{ $spliced{{meta.literal.Segment.literal.Segment start end, expected}} }}
+
+docpDelayProto : meta.Term meta.TermF -> meta.Term meta.TermF
+docpDelayProto tm = $unison{{ '{{tm}} }}
+
+docpWordProto : Text -> meta.Term meta.TermF
+docpWordProto txt = $unison{{ syntax.docWord {{docpTextProto txt}} }}
+
+docpParaProto : [meta.Term meta.TermF] -> meta.Term meta.TermF
+docpParaProto leaves = $unison{{ syntax.docParagraph $list{{leaves}} }}
+
+docpJoinProto : [meta.Term meta.TermF] -> meta.Term meta.TermF
+docpJoinProto leaves = $unison{{ syntax.docJoin $list{{leaves}} }}
+
+docpGroupProto : meta.Term meta.TermF -> meta.Term meta.TermF
+docpGroupProto j = $unison{{ syntax.docGroup {{j}} }}
+
+docpBoldProto : meta.Term meta.TermF -> meta.Term meta.TermF
+docpBoldProto p = $unison{{ syntax.docBold {{p}} }}
+
+docpItalicProto : meta.Term meta.TermF -> meta.Term meta.TermF
+docpItalicProto p = $unison{{ syntax.docItalic {{p}} }}
+
+docpStrikethroughProto : meta.Term meta.TermF -> meta.Term meta.TermF
+docpStrikethroughProto p = $unison{{ syntax.docStrikethrough {{p}} }}
+
+docpCodeProto : meta.Term meta.TermF -> meta.Term meta.TermF
+docpCodeProto w = $unison{{ syntax.docCode {{w}} }}
+
+docpVerbatimProto : meta.Term meta.TermF -> meta.Term meta.TermF
+docpVerbatimProto w = $unison{{ syntax.docVerbatim {{w}} }}
+
+docpLinkProto : meta.Term meta.TermF -> meta.Term meta.TermF
+docpLinkProto e = $unison{{ syntax.docLink {{e}} }}
+
+docpEmbedTermLinkProto : meta.Term meta.TermF -> meta.Term meta.TermF
+docpEmbedTermLinkProto d = $unison{{ syntax.docEmbedTermLink {{d}} }}
+
+docpEmbedTypeLinkProto : meta.Term meta.TermF -> meta.Term meta.TermF
+docpEmbedTypeLinkProto r = $unison{{ syntax.docEmbedTypeLink {{r}} }}
+
+docpNamedLinkProto : meta.Term meta.TermF -> meta.Term meta.TermF -> meta.Term meta.TermF
+docpNamedLinkProto name target = $unison{{ syntax.docNamedLink {{name}} {{target}} }}
+
+docpTranscludeProto : meta.Term meta.TermF -> meta.Term meta.TermF
+docpTranscludeProto t = $unison{{ syntax.docTransclude {{t}} }}
+
+docpEvalInlineProto : meta.Term meta.TermF -> meta.Term meta.TermF
+docpEvalInlineProto d = $unison{{ syntax.docEvalInline {{d}} }}
+
+docpEvalProto : meta.Term meta.TermF -> meta.Term meta.TermF
+docpEvalProto d = $unison{{ syntax.docEval {{d}} }}
+
+docpExampleProto : meta.Term meta.TermF -> meta.Term meta.TermF
+docpExampleProto d = $unison{{ syntax.docExample 0 {{d}} }}
+
+docpExampleBlockProto : meta.Term meta.TermF -> meta.Term meta.TermF
+docpExampleBlockProto d = $unison{{ syntax.docExampleBlock 0 {{d}} }}
+
+docpCodeBlockProto : Text -> Text -> meta.Term meta.TermF
+docpCodeBlockProto lang body =
+  $unison{{ syntax.docCodeBlock {{docpTextProto lang}} {{docpTextProto body}} }}
+
+docpLatexProto : Text -> meta.Term meta.TermF
+docpLatexProto body =
+  $unison{{ Doc2.Special (Doc2.SpecialForm.EmbedInline (Any.Any (Doc2.LaTeXInline.LaTeXInline {{docpTextProto body}}))) }}
+
+docpBulletedListProto : [meta.Term meta.TermF] -> meta.Term meta.TermF
+docpBulletedListProto cols = $unison{{ syntax.docBulletedList $list{{cols}} }}
+
+docpNumberedListProto : Nat -> [meta.Term meta.TermF] -> meta.Term meta.TermF
+docpNumberedListProto n cols =
+  $unison{{ syntax.docNumberedList {{docpNatProto n}} $list{{cols}} }}
+
+docpColumnProto : [meta.Term meta.TermF] -> meta.Term meta.TermF
+docpColumnProto xs = $unison{{ syntax.docColumn $list{{xs}} }}
+
+docpSectionProto : meta.Term meta.TermF -> [meta.Term meta.TermF] -> meta.Term meta.TermF
+docpSectionProto title body = $unison{{ syntax.docSection {{title}} $list{{body}} }}
+
+docpUntitledProto : [meta.Term meta.TermF] -> meta.Term meta.TermF
+docpUntitledProto xs = $unison{{ syntax.docUntitledSection $list{{xs}} }}
+
+docpSourceProto : [meta.Term meta.TermF] -> meta.Term meta.TermF
+docpSourceProto elems = $unison{{ syntax.docSource $list{{elems}} }}
+
+docpFoldedSourceProto : [meta.Term meta.TermF] -> meta.Term meta.TermF
+docpFoldedSourceProto elems = $unison{{ syntax.docFoldedSource $list{{elems}} }}
+
+docpSourceElementProto : meta.Term meta.TermF -> [meta.Term meta.TermF] -> meta.Term meta.TermF
+docpSourceElementProto link anns =
+  $unison{{ syntax.docSourceElement {{link}} $list{{anns}} }}
+
+docpEmbedAnnotationProto : meta.Term meta.TermF -> meta.Term meta.TermF
+docpEmbedAnnotationProto a = $unison{{ syntax.docEmbedAnnotation {{a}} }}
+
+docpSignatureProto : [meta.Term meta.TermF] -> meta.Term meta.TermF
+docpSignatureProto links = $unison{{ syntax.docSignature $list{{links}} }}
+
+docpSignatureInlineProto : meta.Term meta.TermF -> meta.Term meta.TermF
+docpSignatureInlineProto x = $unison{{ syntax.docSignatureInline {{x}} }}
+
+docpEmbedSignatureLinkProto : meta.Term meta.TermF -> meta.Term meta.TermF
+docpEmbedSignatureLinkProto d = $unison{{ syntax.docEmbedSignatureLink {{d}} }}
+
+-- Parser primitives over the Parse ability. All docp parsers run in
+-- {Parse DocErr}: the custom error payload is a segment
+-- (start, end, message) carried by Parse.Error.UserDefined.
+
+docpAttempt : '{Parse DocErr} a ->{Parse DocErr} (Optional a)
+docpAttempt p =
+  match Parse.try! (Parse.atomic p) with
+    builtin.Either.Left _ -> None
+    builtin.Either.Right a -> Some a
+
+docpFailAt : Nat -> Text ->{Parse DocErr} x
+docpFailAt at msg =
+  Parse.fail (Parse.Error.UserDefined (DocErr at (at Nat.+ 1) msg))
+
+docpResetNone : Nat ->{Parse DocErr} (Optional Char)
+docpResetNone mark =
+  Parse._reset mark
+  None
+
+docpUnmarkSome : Nat -> Char ->{Parse DocErr} (Optional Char)
+docpUnmarkSome mark c =
+  Parse._unmark mark
+  Some c
+
+docpResetPeeked : Nat -> Optional Char ->{Parse DocErr} (Optional Char)
+docpResetPeeked mark peeked =
+  Parse._reset mark
+  peeked
+
+docpResetBool : Nat -> Boolean ->{Parse DocErr} Boolean
+docpResetBool mark ahead =
+  match Parse._reset mark with
+    _ -> ahead
+
+docpPeekChar : DocCtx ->{Parse DocErr} (Optional Char)
+docpPeekChar ctx =
+  mark = Parse._mark
+  match Parse.try! (do Parse.take! 1) with
+    builtin.Either.Right t ->
+      docpResetPeeked mark
+        (match Text.toCharList t with
+          [c] -> Some c
+          _ -> None)
+    builtin.Either.Left _ -> None
+
+docpTakeCharIf : DocCtx -> (Char -> Boolean) ->{Parse DocErr} (Optional Char)
+docpTakeCharIf ctx pred =
+  mark = Parse._mark
+  match Parse.try! (do Parse.take! 1) with
+    builtin.Either.Right t ->
+      match Text.toCharList t with
+        [c] ->
+          if pred c
+            then docpUnmarkSome mark c
+            else docpResetNone mark
+        _ -> docpResetNone mark
+    builtin.Either.Left _ -> None
+
+docpTakeWhileGo : DocCtx -> (Char -> Boolean) -> [Char] ->{Parse DocErr} [Char]
+docpTakeWhileGo ctx pred acc =
+  match docpTakeCharIf ctx pred with
+    Some c -> docpTakeWhileGo ctx pred (c +: acc)
+    None -> docpReverse acc
+
+docpTakeWhileChars : DocCtx -> (Char -> Boolean) ->{Parse DocErr} [Char]
+docpTakeWhileChars ctx pred = docpTakeWhileGo ctx pred []
+
+docpSkipWhileGo : DocCtx -> (Char -> Boolean) -> Nat ->{Parse DocErr} Nat
+docpSkipWhileGo ctx pred count =
+  match docpTakeCharIf ctx pred with
+    Some _c -> docpSkipWhileGo ctx pred (count Nat.+ 1)
+    None -> count
+
+docpSkipWhileChars : DocCtx -> (Char -> Boolean) ->{Parse DocErr} Nat
+docpSkipWhileChars ctx pred = docpSkipWhileGo ctx pred 0
+
+docpSkipN : Nat ->{Parse DocErr} ()
+docpSkipN n =
+  match Parse.trySkip n with
+    builtin.Either.Right _ -> ()
+    builtin.Either.Left e -> Parse.fail e
+
+docpIsAtText : Text ->{Parse DocErr} Boolean
+docpIsAtText t =
+  match Parse.try! (Parse.lookAhead (do Parse.text! t)) with
+    builtin.Either.Right _ -> true
+    builtin.Either.Left _ -> false
+
+docpStartsWithAnyGo : [Text] ->{Parse DocErr} Boolean
+docpStartsWithAnyGo stops =
+  match stops with
+    [] -> false
+    s +: rest ->
+      match docpIsAtText s with
+        true -> true
+        false -> docpStartsWithAnyGo rest
+
+docpStartsWithAny : [Text] ->{Parse DocErr} Boolean
+docpStartsWithAny stops = docpStartsWithAnyGo stops
+
+docpSkipSpacesAll : DocCtx ->{Parse DocErr} ()
+docpSkipSpacesAll ctx =
+  skipped = docpSkipWhileChars ctx docpIsSpaceChar
+  ()
+
+docpSkipNonNewlineSpaces : DocCtx ->{Parse DocErr} ()
+docpSkipNonNewlineSpaces ctx =
+  skipped = docpSkipWhileChars ctx (c -> docpIsSpaceChar c && docpNot (c == ?\n) && docpNot (c == ?\r))
+  ()
+
+-- Whitespace runs used between leaves: sp (at most one newline,
+-- unless the body ends) and whitespaceWithoutParagraphBreak (used
+-- inside emphasis: trailing spaces plus at most one newline).
+
+docpSp : DocCtx ->{Parse DocErr} ()
+docpSp ctx =
+  off0 = Parse.offset
+  run = docpTakeWhileChars ctx docpIsSpaceChar
+  match run with
+    [] -> docpFailAt off0 "expected whitespace"
+    _ ->
+      off = Parse.offset
+      if off >= docpCtxLen ctx
+        then ()
+        else
+          if docpCountNewlines run >= 2
+            then docpFailAt off0 "blank line"
+            else ()
+
+docpSkipWSNoParaBreak : DocCtx ->{Parse DocErr} ()
+docpSkipWSNoParaBreak ctx =
+  first = docpSkipWhileChars ctx (c -> docpIsSpaceChar c && docpNot (c == ?\n) && docpNot (c == ?\r))
+  newlineDone = docpSkipOneNewline ctx
+  second = docpSkipWhileChars ctx (c -> docpIsSpaceChar c && docpNot (c == ?\n) && docpNot (c == ?\r))
+  ()
+
+docpSkipOneNewline : DocCtx ->{Parse DocErr} Boolean
+docpSkipOneNewline ctx =
+  match docpAttempt (do docpNewline ctx) with
+    Some _ -> true
+    None -> false
+
+docpNewline : DocCtx ->{Parse DocErr} ()
+docpNewline ctx =
+  atCrlf = docpIsAtText "\r\n"
+  if atCrlf
+    then docpSkipN 2
+    else
+      match docpPeekChar ctx with
+        Some c ->
+          if c == ?\n
+            then docpSkipN 1
+            else docpFailAt 0 "expected newline"
+        None -> docpFailAt 0 "expected newline"
+
+-- Paragraph leaves: spaced leafy runs. A leafy run groups adjacent
+-- leaves the way the Haskell leafy does: a run of one leaf stays
+-- bare, longer runs nest as Group (Join [first, rest]).
+
+docpLeafyRun : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
+docpLeafyRun ctx stops =
+  first = docpLeaf ctx stops
+  match docpAttempt (do docpLeafyRun ctx stops) with
+    None -> first
+    Some rest -> docpGroupProto (docpJoinProto [first, rest])
+
+docpManyAttemptGo : '{Parse DocErr} a -> [a] ->{Parse DocErr} [a]
+docpManyAttemptGo p acc =
+  match docpAttempt p with
+    Some x -> docpManyAttemptGo p (x +: acc)
+    None -> docpReverse acc
+
+docpManyAttempt : '{Parse DocErr} a ->{Parse DocErr} [a]
+docpManyAttempt p = docpManyAttemptGo p []
+
+docpSpLeafy : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
+docpSpLeafy ctx stops =
+  sp = docpSp ctx
+  docpLeafyRun ctx stops
+
+docpParaLeaves : DocCtx -> [Text] ->{Parse DocErr} [meta.Term meta.TermF]
+docpParaLeaves ctx stops =
+  first = docpLeafyRun ctx stops
+  rest = docpManyAttempt (do docpSpLeafy ctx stops)
+  first +: rest
+
+-- Words: a maximal run of non-space characters that does not start
+-- a stop sequence, is not }}-prefixed, and is not all '#'.
+
+docpWordCharsGo : DocCtx -> [Text] -> [Char] ->{Parse DocErr} [Char]
+docpWordCharsGo ctx stops acc =
+  atStop = docpStartsWithAny stops
+  if atStop
+    then docpReverse acc
+    else
+      match docpTakeCharIf ctx (c -> docpNot (docpIsSpaceChar c)) with
+        Some c -> docpWordCharsGo ctx stops (c +: acc)
+        None -> docpReverse acc
+
+docpAllHash : [Char] -> Boolean
+docpAllHash chars =
+  match chars with
+    [] -> false
+    c +: rest ->
+      if c == ?#
+        then
+          match rest with
+            [] -> true
+            _ -> docpAllHash rest
+        else false
+
+docpWordLeaf : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
+docpWordLeaf ctx stops =
+  start = Parse.offset
+  chars = docpWordCharsGo ctx stops []
+  match chars with
+    [] -> docpFailAt start "expected word"
+    _ ->
+      text = Text.fromCharList chars
+      if docpStartsWith chars [?}, ?}]
+        then docpFailAt start "reserved word"
+        else
+          if docpAllHash chars
+            then docpFailAt start "reserved word"
+            else docpWordProto text
+
+-- Name tokens for links, @source/@signature elements: an optional
+-- type/ability keyword, then a run of name characters. The segment
+-- handed to the compiler's reference splice is the name run only
+-- (the keyword is consumed here, which is how the built-in lexer
+-- tokenises {type Foo}).
+
+docpIsNameChar : Char -> Boolean
+docpIsNameChar c =
+  if docpIsSpaceChar c
+    then false
+    else
+      if c == ?{ || c == ?} || c == ?, || c == ?@ || c == ?( || c == ?) || c == ?[ || c == ?]
+        then false
+        else true
+
+docpCharAtPure : DocCtx -> Nat -> Optional Char
+docpCharAtPure ctx at =
+  match docpDropChars at (docpCtxChars ctx) with
+    [] -> None
+    c +: _rest -> Some c
+
+docpNextIsSpacePure : DocCtx -> Nat -> Boolean
+docpNextIsSpacePure ctx at =
+  match docpCharAtPure ctx at with
+    Some c -> docpIsSpaceChar c
+    None -> false
+
+docpKeywordAtPure : DocCtx -> Nat -> Optional (Boolean, Nat)
+docpKeywordAtPure ctx off =
+  chars = docpCtxChars ctx
+  if docpStartsAt chars off (Text.toCharList "type") && docpNextIsSpacePure ctx (off Nat.+ 4)
+    then Some (true, 4)
+    else
+      if docpStartsAt chars off (Text.toCharList "ability") && docpNextIsSpacePure ctx (off Nat.+ 7)
+        then Some (true, 7)
+        else None
+
+docpNameTokenRestEnd : DocCtx -> Boolean -> Nat ->{Parse DocErr} (Boolean, Nat, Nat)
+docpNameTokenRestEnd ctx isType start =
+  match Parse.offset with
+    segEnd -> (isType, start, segEnd)
+
+docpNameTokenRestFrom : DocCtx -> Boolean -> Nat ->{Parse DocErr} (Boolean, Nat, Nat)
+docpNameTokenRestFrom ctx isType start =
+  match docpTakeWhileChars ctx docpIsNameChar with
+    [] -> docpFailAt start "expected name"
+    _ -> docpNameTokenRestEnd ctx isType start
+
+docpNameTokenRest : DocCtx -> Boolean ->{Parse DocErr} (Boolean, Nat, Nat)
+docpNameTokenRest ctx isType =
+  match Parse.offset with
+    start -> docpNameTokenRestFrom ctx isType start
+
+docpNameTokenKeywordSpaces : DocCtx -> Boolean ->{Parse DocErr} (Boolean, Nat, Nat)
+docpNameTokenKeywordSpaces ctx isType =
+  match docpSkipSpacesAll ctx with
+    _ -> docpNameTokenRest ctx isType
+
+docpNameTokenKeyword : DocCtx -> Boolean -> Nat ->{Parse DocErr} (Boolean, Nat, Nat)
+docpNameTokenKeyword ctx isType kwLen =
+  match docpSkipN kwLen with
+    _ -> docpNameTokenKeywordSpaces ctx isType
+
+docpNameTokenFrom : DocCtx -> Nat ->{Parse DocErr} (Boolean, Nat, Nat)
+docpNameTokenFrom ctx off =
+  match docpKeywordAtPure ctx off with
+    Some (_isType, kwLen) -> docpNameTokenKeyword ctx true kwLen
+    None -> docpNameTokenRest ctx false
+
+docpNameToken : DocCtx ->{Parse DocErr} (Boolean, Nat, Nat)
+docpNameToken ctx =
+  match Parse.offset with
+    off -> docpNameTokenFrom ctx off
+
+-- Links: {name} and {type Name}.
+
+-- Term links splice as ordinary fresh-type terms: the segment parses
+-- to the same delayed reference term the built-in parser stores in
+-- Doc2.Term payloads (TermPrinter.toDocEmbedTermLink and the Server
+-- renderer both pattern-match Referent' Ref/Constructor terms, not
+-- termLink nodes; a Link.Term reference splice would substitute a
+-- termLink node and break both). Type links keep the Link.Type
+-- reference splice, whose typeLink node is the built-in shape. A
+-- side benefit: same-file term links resolve as ordinary variables.
+
+docpLinkFinish : DocCtx -> Boolean -> Nat -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpLinkFinish ctx isType nameStart nameEnd =
+  docpSkipSpacesAll ctx
+  Parse.text! "}"
+  if isType
+    then docpLinkProto (docpEmbedTypeLinkProto (docpSpliceProto nameStart nameEnd docpRefTypeTy))
+    else docpLinkProto (docpEmbedTermLinkProto (docpDelayProto (docpSpliceProto nameStart nameEnd docpFreshTy)))
+
+docpLinkRest : DocCtx -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpLinkRest ctx start =
+  tok = docpNameToken ctx
+  match tok with
+    (isType, nameStart, nameEnd) -> docpLinkFinish ctx isType nameStart nameEnd
+
+docpLink : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
+docpLink ctx _stops =
+  start = Parse.offset
+  Parse.text! "{"
+  peeked = docpPeekChar ctx
+  match peeked with
+    Some c ->
+      if c == ?{
+        then docpFailAt start "not a link"
+        else docpLinkRest ctx start
+    None -> docpFailAt start "not a link"
+
+-- Named links: [text](target), target a single link or a flat run
+-- of transclusions and words.
+
+docpNamedTargetWord : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
+docpNamedTargetWord ctx stops =
+  match docpAttempt (do docpTranscludeLeaf ctx) with
+    Some t -> t
+    None -> docpWordLeaf ctx (")" +: stops)
+
+docpNamedTargetWordsRestCons : DocCtx -> [Text] -> meta.Term meta.TermF ->{Parse DocErr} [meta.Term meta.TermF]
+docpNamedTargetWordsRestCons ctx stops w =
+  rest = docpNamedTargetWordsRest ctx stops
+  w +: rest
+
+docpNamedTargetWordsRest : DocCtx -> [Text] ->{Parse DocErr} [meta.Term meta.TermF]
+docpNamedTargetWordsRest ctx stops =
+  match docpAttempt (do docpNamedTargetWord ctx stops) with
+    Some w -> docpNamedTargetWordsRestCons ctx stops w
+    None -> []
+
+docpNamedTargetWords : DocCtx -> [Text] ->{Parse DocErr} [meta.Term meta.TermF]
+docpNamedTargetWords ctx stops =
+  first = docpNamedTargetWord ctx stops
+  rest = docpNamedTargetWordsRest ctx stops
+  first +: rest
+
+docpNamedTarget : DocCtx -> [Text] ->{Parse DocErr} [meta.Term meta.TermF]
+docpNamedTarget ctx stops =
+  match docpAttempt (do docpLink ctx stops) with
+    Some linkProto -> [linkProto]
+    None -> docpNamedTargetWords ctx stops
+
+docpNamedLink : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
+docpNamedLink ctx stops =
+  Parse.text! "["
+  nameLeaves = docpParaLeaves ctx ("]" +: stops)
+  Parse.text! "]"
+  Parse.text! "("
+  target = docpNamedTarget ctx stops
+  Parse.text! ")"
+  docpNamedLinkProto (docpParaProto nameLeaves) (docpGroupProto (docpJoinProto target))
+
+-- Transclusions {{term}}: the segment is found with the balanced
+-- scanner so nested {{...}} forms inside the term do not end it.
+
+docpTranscludeConsume : DocCtx -> Nat -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpTranscludeConsume ctx segStart segEnd =
+  docpSkipN (Nat.drop segEnd segStart)
+  Parse.text! "}}"
+  docpTranscludeProto (docpSpliceProto segStart segEnd docpFreshTy)
+
+docpTranscludeFinish : DocCtx -> Nat -> Nat -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpTranscludeFinish ctx start segStart segEnd =
+  if segEnd == segStart
+    then docpFailAt start "empty transclusion"
+    else docpTranscludeConsume ctx segStart segEnd
+
+docpTranscludeLeaf : DocCtx ->{Parse DocErr} (meta.Term meta.TermF)
+docpTranscludeLeaf ctx =
+  start = Parse.offset
+  Parse.text! "{{"
+  segStart = Parse.offset
+  match docpTranscludeEnd ctx segStart with
+    None -> docpFailAt start "unterminated transclusion"
+    Some segEnd -> docpTranscludeFinish ctx start segStart segEnd
+
+-- Inline examples ``term``: a term splice with a fresh-variable
+-- expected type, wrapped as docExample 0 (delayed). (The built-in
+-- parser abstracts application arguments' free variables into a
+-- lambda; a splice cannot, so examples mentioning unbound
+-- variables fail typechecking here -- see the phase 3 report.)
+
+docpExampleFinish : DocCtx -> Nat -> Nat -> Text ->{Parse DocErr} (meta.Term meta.TermF)
+docpExampleFinish ctx segStart segEnd ticksText =
+  docpSkipN (Nat.drop segEnd segStart)
+  Parse.text! ticksText
+  docpExampleProto (docpDelayProto (docpSpliceProto segStart segEnd docpFreshTy))
+
+docpExampleRestSome : DocCtx -> Nat -> Nat -> Text ->{Parse DocErr} (meta.Term meta.TermF)
+docpExampleRestSome ctx segStart segEnd ticksText =
+  if segEnd == segStart
+    then docpFailAt segStart "empty example"
+    else docpExampleFinish ctx segStart segEnd ticksText
+
+docpExampleRest : DocCtx -> Nat -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpExampleRest ctx start totalTicks =
+  docpSkipSpacesAll ctx
+  segStart = Parse.offset
+  ticksText = Text.fromCharList (docpRepeatChar totalTicks ?`)
+  match docpFindSub (docpCtxChars ctx) segStart (Text.toCharList ticksText) with
+    None -> docpFailAt start "unterminated example"
+    Some segEnd -> docpExampleRestSome ctx segStart segEnd ticksText
+
+docpExample : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
+docpExample ctx _stops =
+  start = Parse.offset
+  Parse.text! "`"
+  ticks = docpTakeWhileChars ctx (c -> c == ?`)
+  match ticks with
+    [] -> docpFailAt start "not an example"
+    _ -> docpExampleRest ctx start (docpLen ticks Nat.+ 1)
+
+-- Emphasis: **bold**, __italic__, ~~strikethrough~~. The opening
+-- run length fixes the closing delimiter; the next character after
+-- the opening run must not be space.
+
+docpEmphasisLeavesGoNext : DocCtx -> [Text] -> Text -> Nat -> meta.Term meta.TermF -> [meta.Term meta.TermF] ->{Parse DocErr} [meta.Term meta.TermF]
+docpEmphasisLeavesGoNext ctx stops runText start leaf acc =
+  docpSkipWSNoParaBreak ctx
+  docpEmphasisLeavesGo ctx stops runText start (leaf +: acc)
+
+docpEmphasisLeavesGo : DocCtx -> [Text] -> Text -> Nat -> [meta.Term meta.TermF] ->{Parse DocErr} [meta.Term meta.TermF]
+docpEmphasisLeavesGo ctx stops runText start acc =
+  atEnd = docpIsAtText runText
+  if atEnd
+    then docpReverse acc
+    else
+      match docpAttempt (do docpLeafyRun ctx (runText +: stops)) with
+        None -> docpFailAt start "unterminated emphasis"
+        Some leaf -> docpEmphasisLeavesGoNext ctx stops runText start leaf acc
+
+docpEmphasisLeaves : DocCtx -> [Text] -> Text -> (meta.Term meta.TermF -> meta.Term meta.TermF) -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpEmphasisLeaves ctx stops runText wrap start =
+  leaves = docpEmphasisLeavesGo ctx stops runText start []
+  Parse.text! runText
+  wrap (docpParaProto leaves)
+
+docpEmphasisRest : DocCtx -> [Text] -> Text -> (meta.Term meta.TermF -> meta.Term meta.TermF) -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpEmphasisRest ctx stops runText wrap start =
+  peeked = docpPeekChar ctx
+  match peeked with
+    Some c ->
+      if docpIsSpaceChar c
+        then docpFailAt start "not emphasis"
+        else docpEmphasisLeaves ctx stops runText wrap start
+    None -> docpFailAt start "not emphasis"
+
+docpEmphasis : DocCtx -> [Text] -> Char -> (meta.Term meta.TermF -> meta.Term meta.TermF) ->{Parse DocErr} (meta.Term meta.TermF)
+docpEmphasis ctx stops delimChar wrap =
+  start = Parse.offset
+  runChars = docpTakeWhileChars ctx (c -> c == delimChar)
+  match runChars with
+    [] -> docpFailAt start "not emphasis"
+    _ -> docpEmphasisRest ctx stops (Text.fromCharList runChars) wrap start
+
+-- Inline code `...` and verbatim ''...'': a single backtick not
+-- followed by a backtick, or a run of two or more apostrophes.
+-- Multi-line verbatim bodies are trimmed like the built-in parser
+-- (trimAroundDelimiters, then trimIndentFromVerbatimBlock).
+
+docpSingleTick : DocCtx ->{Parse DocErr} ()
+docpSingleTick ctx =
+  Parse.text! "`"
+  peeked = docpPeekChar ctx
+  match peeked with
+    Some c -> if c == ?` then docpFailAt 0 "double tick" else ()
+    None -> docpFailAt 0 "double tick"
+
+docpQuoteRun : DocCtx ->{Parse DocErr} Text
+docpQuoteRun ctx =
+  Parse.text! "''"
+  more = docpTakeWhileChars ctx (c -> c == ?')
+  "''" ++ Text.fromCharList more
+
+docpVerbatimDelim : DocCtx ->{Parse DocErr} (Optional Text)
+docpVerbatimDelim ctx =
+  match docpAttempt (do docpSingleTick ctx) with
+    Some _ -> Some "`"
+    None ->
+      match docpAttempt (do docpQuoteRun ctx) with
+        Some runText -> Some runText
+        None -> None
+
+docpVerbatimFinish : DocCtx -> Nat -> Nat -> Nat -> Text ->{Parse DocErr} (meta.Term meta.TermF)
+docpVerbatimFinish ctx start contentStart contentEnd delim =
+  rawChars = docpSubChars (docpCtxChars ctx) contentStart contentEnd
+  docpSkipN (Nat.drop contentEnd contentStart)
+  Parse.text! delim
+  rawText = Text.fromCharList rawChars
+  if docpCountNewlines rawChars >= 1
+    then docpVerbatimProto (docpWordProto (docpTrimIndent (Nat.drop (docpColumnAt ctx start) 1) (docpTrimAroundDelimiters rawText)))
+    else docpCodeProto (docpWordProto rawText)
+
+docpVerbatimRest : DocCtx -> Nat -> Text ->{Parse DocErr} (meta.Term meta.TermF)
+docpVerbatimRest ctx start delim =
+  contentStart = Parse.offset
+  match docpFindSub (docpCtxChars ctx) contentStart (Text.toCharList delim) with
+    None -> docpFailAt start "unterminated verbatim"
+    Some contentEnd -> docpVerbatimFinish ctx start contentStart contentEnd delim
+
+docpVerbatim : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
+docpVerbatim ctx _stops =
+  start = Parse.offset
+  delim = docpVerbatimDelim ctx
+  match delim with
+    None -> docpFailAt start "not verbatim"
+    Some d -> docpVerbatimRest ctx start d
+
+-- Keyed inline forms: @source{...}, @foldedSource{...},
+-- @eval{...}, @signature{...}, @signatures{...},
+-- @inlineSignature{...}. Unknown keywords fall through to the
+-- word leaf, as in the built-in parser (keyedInline is a try).
+
+docpBraceAfterKeyword : DocCtx ->{Parse DocErr} Boolean
+docpBraceAfterKeyword ctx =
+  match docpAttempt (do Parse.text! " {") with
+    Some _ -> true
+    None ->
+      match docpAttempt (do Parse.text! "{") with
+        Some _ -> true
+        None -> false
+
+docpEvalInlineFinish : DocCtx -> Nat -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpEvalInlineFinish ctx segStart segEnd =
+  docpSkipN (Nat.drop segEnd segStart)
+  Parse.text! "}"
+  docpEvalInlineProto (docpDelayProto (docpSpliceProto segStart segEnd docpFreshTy))
+
+docpEvalInlineSome : DocCtx -> Nat -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpEvalInlineSome ctx segStart segEnd =
+  if segEnd == segStart
+    then docpFailAt segStart "empty @eval"
+    else docpEvalInlineFinish ctx segStart segEnd
+
+docpEvalInlineForm : DocCtx ->{Parse DocErr} (meta.Term meta.TermF)
+docpEvalInlineForm ctx =
+  segStart = Parse.offset
+  match docpBraceEnd ctx segStart with
+    None -> docpFailAt segStart "unterminated @eval"
+    Some segEnd -> docpEvalInlineSome ctx segStart segEnd
+
+docpAnnotationIdentFinish : DocCtx -> Nat -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpAnnotationIdentFinish ctx start segEnd =
+  docpSkipSpacesAll ctx
+  docpEmbedAnnotationProto (docpSpliceProto start segEnd docpFreshTy)
+
+docpAnnotationIdentRest : DocCtx -> Boolean -> Nat -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpAnnotationIdentRest ctx isType start segEnd =
+  if isType
+    then docpFailAt start "type annotation not allowed"
+    else docpAnnotationIdentFinish ctx start segEnd
+
+docpAnnotationIdent : DocCtx ->{Parse DocErr} (meta.Term meta.TermF)
+docpAnnotationIdent ctx =
+  tok = docpNameToken ctx
+  match tok with
+    (isType, start, segEnd) -> docpAnnotationIdentRest ctx isType start segEnd
+
+docpAnnotationTranscludeFinish : DocCtx -> meta.Term meta.TermF ->{Parse DocErr} (meta.Term meta.TermF)
+docpAnnotationTranscludeFinish ctx t =
+  docpSkipSpacesAll ctx
+  docpEmbedAnnotationProto t
+
+docpAnnotation : DocCtx ->{Parse DocErr} (meta.Term meta.TermF)
+docpAnnotation ctx =
+  match docpAttempt (do docpTranscludeLeaf ctx) with
+    Some t -> docpAnnotationTranscludeFinish ctx t
+    None -> docpAnnotationIdent ctx
+
+docpAnnotationsRestCons : DocCtx -> meta.Term meta.TermF ->{Parse DocErr} [meta.Term meta.TermF]
+docpAnnotationsRestCons ctx a =
+  rest = docpAnnotationsRest ctx
+  a +: rest
+
+docpAnnotationsRest : DocCtx ->{Parse DocErr} [meta.Term meta.TermF]
+docpAnnotationsRest ctx =
+  match docpAttempt (do docpAnnotation ctx) with
+    Some a -> docpAnnotationsRestCons ctx a
+    None -> []
+
+docpAnnotations : DocCtx ->{Parse DocErr} [meta.Term meta.TermF]
+docpAnnotations ctx =
+  Parse.text! "@"
+  docpSkipSpacesAll ctx
+  first = docpAnnotation ctx
+  rest = docpAnnotationsRest ctx
+  first +: rest
+
+docpAnnotationsOpt : DocCtx ->{Parse DocErr} [meta.Term meta.TermF]
+docpAnnotationsOpt ctx =
+  match docpAttempt (do docpAnnotations ctx) with
+    Some anns -> anns
+    None -> []
+
+docpSourceElemRest : DocCtx -> Boolean -> Nat -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpSourceElemRest ctx isType start segEnd =
+  docpSkipSpacesAll ctx
+  anns = docpAnnotationsOpt ctx
+  if isType
+    then docpSourceElementProto (docpEmbedTypeLinkProto (docpSpliceProto start segEnd docpRefTypeTy)) anns
+    else docpSourceElementProto (docpEmbedTermLinkProto (docpDelayProto (docpSpliceProto start segEnd docpFreshTy))) anns
+
+docpSourceElem : DocCtx ->{Parse DocErr} (meta.Term meta.TermF)
+docpSourceElem ctx =
+  tok = docpNameToken ctx
+  match tok with
+    (isType, start, segEnd) -> docpSourceElemRest ctx isType start segEnd
+
+docpSourceElemAfterComma : DocCtx ->{Parse DocErr} (meta.Term meta.TermF)
+docpSourceElemAfterComma ctx =
+  docpSkipSpacesAll ctx
+  Parse.text! ","
+  docpSkipSpacesAll ctx
+  docpSourceElem ctx
+
+docpSourceRestCons : DocCtx -> meta.Term meta.TermF ->{Parse DocErr} [meta.Term meta.TermF]
+docpSourceRestCons ctx e =
+  rest = docpSourceRest ctx
+  e +: rest
+
+docpSourceRest : DocCtx ->{Parse DocErr} [meta.Term meta.TermF]
+docpSourceRest ctx =
+  match docpAttempt (do docpSourceElemAfterComma ctx) with
+    Some e -> docpSourceRestCons ctx e
+    None -> []
+
+docpSourceForm : DocCtx -> Boolean ->{Parse DocErr} (meta.Term meta.TermF)
+docpSourceForm ctx folded =
+  first = docpSourceElem ctx
+  rest = docpSourceRest ctx
+  docpSkipSpacesAll ctx
+  Parse.text! "}"
+  if folded
+    then docpFoldedSourceProto (first +: rest)
+    else docpSourceProto (first +: rest)
+
+docpSignatureLinkFinish : DocCtx -> Nat -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpSignatureLinkFinish ctx start segEnd =
+  docpSkipSpacesAll ctx
+  docpEmbedSignatureLinkProto (docpDelayProto (docpSpliceProto start segEnd docpFreshTy))
+
+docpSignatureLinkRest : DocCtx -> Boolean -> Nat -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpSignatureLinkRest ctx isType start segEnd =
+  if isType
+    then docpFailAt start "type signature not allowed"
+    else docpSignatureLinkFinish ctx start segEnd
+
+docpSignatureLink : DocCtx ->{Parse DocErr} (meta.Term meta.TermF)
+docpSignatureLink ctx =
+  tok = docpNameToken ctx
+  match tok with
+    (isType, start, segEnd) -> docpSignatureLinkRest ctx isType start segEnd
+
+docpSignatureElemAfterComma : DocCtx ->{Parse DocErr} (meta.Term meta.TermF)
+docpSignatureElemAfterComma ctx =
+  docpSkipSpacesAll ctx
+  Parse.text! ","
+  docpSkipSpacesAll ctx
+  docpSignatureLink ctx
+
+docpSignatureRestCons : DocCtx -> meta.Term meta.TermF ->{Parse DocErr} [meta.Term meta.TermF]
+docpSignatureRestCons ctx e =
+  rest = docpSignatureRest ctx
+  e +: rest
+
+docpSignatureRest : DocCtx ->{Parse DocErr} [meta.Term meta.TermF]
+docpSignatureRest ctx =
+  match docpAttempt (do docpSignatureElemAfterComma ctx) with
+    Some e -> docpSignatureRestCons ctx e
+    None -> []
+
+docpSignatureInlineRest : DocCtx -> Boolean -> Nat -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpSignatureInlineRest ctx isType start segEnd =
+  if isType
+    then docpFailAt start "type signature not allowed"
+    else
+      match docpAttempt (do docpSignatureInlineFinish ctx start segEnd) with
+        Some x -> x
+        None -> docpFailAt start "bad inline signature"
+
+docpSignatureInlineFinish : DocCtx -> Nat -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpSignatureInlineFinish ctx start segEnd =
+  docpSkipSpacesAll ctx
+  Parse.text! "}"
+  docpSignatureInlineProto (docpEmbedSignatureLinkProto (docpDelayProto (docpSpliceProto start segEnd docpFreshTy)))
+
+docpSignatureInlineForm : DocCtx ->{Parse DocErr} (meta.Term meta.TermF)
+docpSignatureInlineForm ctx =
+  tok = docpNameToken ctx
+  match tok with
+    (isType, start, segEnd) -> docpSignatureInlineRest ctx isType start segEnd
+
+docpSignatureForm : DocCtx ->{Parse DocErr} (meta.Term meta.TermF)
+docpSignatureForm ctx =
+  first = docpSignatureLink ctx
+  rest = docpSignatureRest ctx
+  docpSkipSpacesAll ctx
+  Parse.text! "}"
+  docpSignatureProto (first +: rest)
+
+docpKeyedDispatch : DocCtx -> Nat -> Text -> {Parse DocErr} (meta.Term meta.TermF)
+docpKeyedDispatch ctx start keyword =
+  if keyword == "source"
+    then docpSourceForm ctx false
+    else
+      if keyword == "foldedSource"
+        then docpSourceForm ctx true
+        else
+          if keyword == "eval"
+            then docpEvalInlineForm ctx
+            else
+              if keyword == "signature" || keyword == "signatures"
+                then docpSignatureForm ctx
+                else
+                  if keyword == "inlineSignature"
+                    then docpSignatureInlineForm ctx
+                    else docpFailAt start "unknown @keyword"
+
+docpKeyedRest : DocCtx -> Nat -> Text ->{Parse DocErr} (meta.Term meta.TermF)
+docpKeyedRest ctx start keyword =
+  hasBrace = docpBraceAfterKeyword ctx
+  if hasBrace
+    then docpKeyedDispatch ctx start keyword
+    else docpFailAt start "not keyed inline"
+
+docpKeyedInline : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
+docpKeyedInline ctx _stops =
+  start = Parse.offset
+  Parse.text! "@"
+  letters = docpTakeWhileChars ctx docpIsLetterChar
+  docpKeyedRest ctx start (Text.fromCharList letters)
+
+-- Leaf dispatch, in the built-in parser's order. Each alternative
+-- is attempted atomically; the word leaf is the final fallback.
+
+docpLeafWords : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
+docpLeafWords ctx stops = docpWordLeaf ctx stops
+
+docpLeafKeyed : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
+docpLeafKeyed ctx stops =
+  match docpAttempt (do docpKeyedInline ctx stops) with
+    Some x -> x
+    None -> docpLeafWords ctx stops
+
+docpLeafVerbatim : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
+docpLeafVerbatim ctx stops =
+  match docpAttempt (do docpVerbatim ctx stops) with
+    Some x -> x
+    None -> docpLeafKeyed ctx stops
+
+docpLeafStrike : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
+docpLeafStrike ctx stops =
+  match docpAttempt (do docpEmphasis ctx stops ?~ docpStrikethroughProto) with
+    Some x -> x
+    None -> docpLeafVerbatim ctx stops
+
+docpLeafItalic : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
+docpLeafItalic ctx stops =
+  match docpAttempt (do docpEmphasis ctx stops ?_ docpItalicProto) with
+    Some x -> x
+    None -> docpLeafStrike ctx stops
+
+docpLeafBold : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
+docpLeafBold ctx stops =
+  match docpAttempt (do docpEmphasis ctx stops ?* docpBoldProto) with
+    Some x -> x
+    None -> docpLeafItalic ctx stops
+
+docpLeafTransclude : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
+docpLeafTransclude ctx stops =
+  match docpAttempt (do docpTranscludeLeaf ctx) with
+    Some x -> x
+    None -> docpLeafBold ctx stops
+
+docpLeafExample : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
+docpLeafExample ctx stops =
+  match docpAttempt (do docpExample ctx stops) with
+    Some x -> x
+    None -> docpLeafTransclude ctx stops
+
+docpLeafNamedLink : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
+docpLeafNamedLink ctx stops =
+  match docpAttempt (do docpNamedLink ctx stops) with
+    Some x -> x
+    None -> docpLeafExample ctx stops
+
+docpLeaf : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
+docpLeaf ctx stops =
+  match docpAttempt (do docpLink ctx stops) with
+    Some x -> x
+    None -> docpLeafNamedLink ctx stops
+
+-- Block forms: fences. A bare fence is an @eval block splice, an
+-- @typecheck fence is an example block, and a labelled fence is a
+-- code block (pass-through: latex becomes the EmbedInline/
+-- LaTeXInline shape from plan section 4, every other language a
+-- plain CodeBlock; ability forwarding comes in a later phase).
+
+docpFenceText : DocCtx ->{Parse DocErr} Text
+docpFenceText ctx =
+  Parse.text! "```"
+  more = docpTakeWhileChars ctx (c -> c == ?`)
+  "```" ++ Text.fromCharList more
+
+docpRestOfLineBlank : DocCtx ->{Parse DocErr} Boolean
+docpRestOfLineBlank ctx =
+  match Parse.offset with
+    off -> docpRestOfLineBlankGo (docpCtxChars ctx) off
+
+docpRestOfLineBlankGo : [Char] -> Nat ->{Parse DocErr} Boolean
+docpRestOfLineBlankGo chars at = docpRestOfLineBlankPure (docpDropChars at chars)
+
+docpRestOfLineBlankPure : [Char] -> Boolean
+docpRestOfLineBlankPure chars =
+  match chars with
+    [] -> true
+    c +: rest ->
+      if c == ?\n || c == ?\r
+        then true
+        else
+          if docpIsSpaceChar c
+            then docpRestOfLineBlankPure rest
+            else false
+
+docpEvalFenceFinish : DocCtx -> Text ->{Parse DocErr} (meta.Term meta.TermF)
+docpEvalFenceFinish ctx fenceText =
+  docpSkipSpacesAll ctx
+  segStart2 = Parse.offset
+  match docpFindSub (docpCtxChars ctx) segStart2 (Text.toCharList fenceText) with
+    None -> docpFailAt segStart2 "unterminated eval fence"
+    Some segEnd -> docpEvalFenceConsume ctx segStart2 segEnd fenceText
+
+docpEvalFenceConsume : DocCtx -> Nat -> Nat -> Text ->{Parse DocErr} (meta.Term meta.TermF)
+docpEvalFenceConsume ctx segStart segEnd fenceText =
+  docpSkipN (Nat.drop segEnd segStart)
+  Parse.text! fenceText
+  docpEvalProto (docpDelayProto (docpSpliceProto segStart segEnd docpBlockFreshTy))
+
+docpEvalFenceRest : DocCtx -> Nat -> Text ->{Parse DocErr} (meta.Term meta.TermF)
+docpEvalFenceRest ctx start fenceText =
+  blank = docpRestOfLineBlank ctx
+  if blank
+    then docpEvalFenceFinish ctx fenceText
+    else docpFailAt start "not an eval fence"
+
+docpEvalFence : DocCtx ->{Parse DocErr} (meta.Term meta.TermF)
+docpEvalFence ctx =
+  start = Parse.offset
+  fenceText = docpFenceText ctx
+  docpEvalFenceRest ctx start fenceText
+
+docpExampleBlockFinish : DocCtx -> Nat -> Text ->{Parse DocErr} (meta.Term meta.TermF)
+docpExampleBlockFinish ctx segStart fenceText =
+  match docpFindSub (docpCtxChars ctx) segStart (Text.toCharList fenceText) with
+    None -> docpFailAt segStart "unterminated @typecheck fence"
+    Some segEnd -> docpExampleBlockConsume ctx segStart segEnd fenceText
+
+docpExampleBlockConsume : DocCtx -> Nat -> Nat -> Text ->{Parse DocErr} (meta.Term meta.TermF)
+docpExampleBlockConsume ctx segStart segEnd fenceText =
+  docpSkipN (Nat.drop segEnd segStart)
+  Parse.text! fenceText
+  docpExampleBlockProto (docpDelayProto (docpSpliceProto segStart segEnd docpBlockFreshTy))
+
+docpExampleBlockRest : DocCtx -> Nat -> Text ->{Parse DocErr} (meta.Term meta.TermF)
+docpExampleBlockRest ctx start fenceText =
+  segStart = Parse.offset
+  docpExampleBlockFinish ctx segStart fenceText
+
+docpExampleBlock : DocCtx ->{Parse DocErr} (meta.Term meta.TermF)
+docpExampleBlock ctx =
+  start = Parse.offset
+  Parse.text! "@typecheck"
+  docpSkipSpacesAll ctx
+  fenceText = docpFenceText ctx
+  docpExampleBlockRest ctx start fenceText
+
+docpCodeBlockFinish : DocCtx -> Nat -> Text -> Text ->{Parse DocErr} (meta.Term meta.TermF)
+docpCodeBlockFinish ctx fenceCol label body =
+  if label == "latex"
+    then docpLatexProto (docpUncolumn fenceCol body)
+    else docpCodeBlockProto label (docpUncolumn fenceCol body)
+
+docpCodeBlockBody : DocCtx -> Nat -> Text -> Text -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpCodeBlockBody ctx fenceCol label fenceText contentStart =
+  match docpFindSub (docpCtxChars ctx) contentStart (Text.toCharList fenceText) with
+    None -> docpFailAt contentStart "unterminated code fence"
+    Some contentEnd -> docpCodeBlockConsume ctx fenceCol label fenceText contentStart contentEnd
+
+docpCodeBlockConsume : DocCtx -> Nat -> Text -> Text -> Nat -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpCodeBlockConsume ctx fenceCol label fenceText contentStart contentEnd =
+  rawChars = docpSubChars (docpCtxChars ctx) contentStart contentEnd
+  docpSkipN (Nat.drop contentEnd contentStart)
+  Parse.text! fenceText
+  body = docpTrimAroundDelimiters (Text.fromCharList rawChars)
+  docpCodeBlockFinish ctx fenceCol label body
+
+docpCodeBlockLabel : DocCtx -> Nat -> Text ->{Parse DocErr} (meta.Term meta.TermF)
+docpCodeBlockLabel ctx fenceCol fenceText =
+  docpSkipNonNewlineSpaces ctx
+  labelChars = docpTakeWhileChars ctx (c -> docpNot (docpIsSpaceChar c))
+  match labelChars with
+    [] -> docpFailAt 0 "not a code fence"
+    _ ->
+      docpSkipNonNewlineSpaces ctx
+      docpCodeBlockEol ctx fenceCol (Text.fromCharList labelChars) fenceText
+
+docpCodeBlockAfterEol : DocCtx -> Nat -> Text -> Text ->{Parse DocErr} (meta.Term meta.TermF)
+docpCodeBlockAfterEol ctx fenceCol label fenceText =
+  contentStart = Parse.offset
+  docpCodeBlockBody ctx fenceCol label fenceText contentStart
+
+docpCodeBlockEol : DocCtx -> Nat -> Text -> Text ->{Parse DocErr} (meta.Term meta.TermF)
+docpCodeBlockEol ctx fenceCol label fenceText =
+  ok = docpSkipOneNewline ctx
+  if ok
+    then docpCodeBlockAfterEol ctx fenceCol label fenceText
+    else docpFailAt 0 "not a code fence"
+
+docpCodeBlock : DocCtx ->{Parse DocErr} (meta.Term meta.TermF)
+docpCodeBlock ctx =
+  fenceStart = Parse.offset
+  fenceText = docpFenceText ctx
+  docpCodeBlockLabel ctx (Nat.drop (docpColumnAt ctx fenceStart) 1) fenceText
+
+-- Lists. Marker columns are body-relative columns (see the phase 3
+-- report on the first line, whose source column the body slice
+-- cannot recover).
+
+docpStartAheadGo : DocCtx -> Nat ->{Parse DocErr} Boolean
+docpStartAheadGo ctx parentCol =
+  match docpAttempt (do docpBulletedStart ctx parentCol) with
+    Some _ -> true
+    None ->
+      match docpAttempt (do docpNumberedStart ctx parentCol) with
+        Some _ -> true
+        None -> false
+
+docpStartAheadGo2 : DocCtx -> Nat -> Nat ->{Parse DocErr} Boolean
+docpStartAheadGo2 ctx parentCol mark =
+  match docpStartAheadGo ctx parentCol with
+    ahead -> docpResetBool mark ahead
+
+docpStartAhead : DocCtx -> Nat ->{Parse DocErr} Boolean
+docpStartAhead ctx parentCol =
+  match Parse._mark with
+    mark -> docpStartAheadGo2 ctx parentCol mark
+
+docpListSep : DocCtx -> Nat ->{Parse DocErr} ()
+docpListSep ctx parentCol =
+  docpNewline ctx
+  docpSkipNonNewlineSpaces ctx
+  ahead = docpStartAhead ctx parentCol
+  if ahead then () else docpFailAt 0 "not a list separator"
+
+docpBulletedStart : DocCtx -> Nat ->{Parse DocErr} Nat
+docpBulletedStart ctx parentCol =
+  docpSkipNonNewlineSpaces ctx
+  off = Parse.offset
+  col = docpColumnAt ctx off
+  if col <= parentCol
+    then docpFailAt off "not a bullet"
+    else
+      match docpPeekChar ctx with
+        Some c ->
+          if c == ?* || c == ?- || c == ?+
+            then docpBulletedStartSpace ctx col
+            else docpFailAt off "not a bullet"
+        None -> docpFailAt off "not a bullet"
+
+docpBulletedStartSpace : DocCtx -> Nat ->{Parse DocErr} Nat
+docpBulletedStartSpace ctx col =
+  docpSkipN 1
+  peeked = docpPeekChar ctx
+  match peeked with
+    Some c ->
+      if docpIsSpaceChar c then col else docpFailAt 0 "bullet not followed by space"
+    None -> docpFailAt 0 "bullet not followed by space"
+
+docpNumberedValue : Nat -> [Char] -> (Nat, Nat)
+docpNumberedValue col digits =
+  match Nat.fromText (Text.fromCharList digits) with
+    Some n -> (col, n)
+    None -> (col, 0)
+
+docpNumberedStartDot : DocCtx -> Nat -> [Char] ->{Parse DocErr} (Nat, Nat)
+docpNumberedStartDot ctx col digits =
+  match docpAttempt (do Parse.text! ".") with
+    Some _ -> docpNumberedValue col digits
+    None -> docpFailAt 0 "expected ."
+
+docpNumberedStartRest : DocCtx -> Nat -> [Char] ->{Parse DocErr} (Nat, Nat)
+docpNumberedStartRest ctx col digits =
+  match digits with
+    [] -> docpFailAt 0 "not a numbered item"
+    _ -> docpNumberedStartDot ctx col digits
+
+docpNumberedStartDigits : DocCtx -> Nat -> Nat ->{Parse DocErr} (Nat, Nat)
+docpNumberedStartDigits ctx parentCol off =
+  match docpAttempt (do docpTakeWhileChars ctx docpIsDigitChar) with
+    Some digits -> docpNumberedStartRest ctx (docpColumnAt ctx off) digits
+    None -> docpFailAt off "not a numbered item"
+
+docpNumberedStartCol : DocCtx -> Nat ->{Parse DocErr} (Nat, Nat)
+docpNumberedStartCol ctx parentCol =
+  match Parse.offset with
+    off ->
+      if docpColumnAt ctx off <= parentCol
+        then docpFailAt off "not a numbered item"
+        else docpNumberedStartDigits ctx parentCol off
+
+docpNumberedStart : DocCtx -> Nat ->{Parse DocErr} (Nat, Nat)
+docpNumberedStart ctx parentCol =
+  match docpSkipNonNewlineSpaces ctx with
+    _ -> docpNumberedStartCol ctx parentCol
+
+docpSepContinuation : DocCtx -> Nat -> Nat ->{Parse DocErr} ()
+docpSepContinuation ctx paraCol markerCol =
+  docpNewline ctx
+  docpSkipNonNewlineSpaces ctx
+  off = Parse.offset
+  if docpColumnAt ctx off < paraCol
+    then docpFailAt off "item paragraph ends"
+    else
+      match docpStartAhead ctx markerCol with
+        true -> docpFailAt off "next item"
+        false -> ()
+
+docpItemParaNextLeaf : DocCtx -> Nat -> Nat -> [meta.Term meta.TermF] ->{Parse DocErr} [meta.Term meta.TermF]
+docpItemParaNextLeaf ctx paraCol markerCol acc =
+  match docpAttempt (do docpLeafyRun ctx []) with
+    Some leaf -> docpItemParaRest ctx paraCol markerCol (leaf +: acc)
+    None -> docpReverse acc
+
+docpItemParaRest : DocCtx -> Nat -> Nat -> [meta.Term meta.TermF] ->{Parse DocErr} [meta.Term meta.TermF]
+docpItemParaRest ctx paraCol markerCol acc =
+  docpSkipNonNewlineSpaces ctx
+  cont = docpAttempt (do docpSepContinuation ctx paraCol markerCol)
+  docpItemParaNextLeaf ctx paraCol markerCol acc
+
+docpItemParaLeaves : DocCtx -> Nat -> Nat ->{Parse DocErr} [meta.Term meta.TermF]
+docpItemParaLeaves ctx paraCol markerCol =
+  first = docpLeafyRun ctx []
+  docpItemParaRest ctx paraCol markerCol [first]
+
+docpColumnSublist : DocCtx -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpColumnSublist ctx markerCol =
+  docpListSep ctx markerCol
+  docpList ctx markerCol
+
+docpColumn : DocCtx -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpColumn ctx markerCol =
+  docpSkipNonNewlineSpaces ctx
+  paraCol = Parse.offset
+  paraColNum = docpColumnAt ctx paraCol
+  leaves = docpItemParaLeaves ctx paraColNum markerCol
+  sub = docpAttempt (do docpColumnSublist ctx markerCol)
+  docpColumnProto (docpAppend [docpParaProto leaves] (docpOptList sub))
+
+docpOptList : Optional a -> [a]
+docpOptList opt =
+  match opt with
+    Some x -> [x]
+    None -> []
+
+docpBulletItem : DocCtx -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpBulletItem ctx parentCol =
+  markerCol = docpBulletedStart ctx parentCol
+  docpColumn ctx markerCol
+
+docpBulletedRestCons : DocCtx -> Nat -> meta.Term meta.TermF ->{Parse DocErr} [meta.Term meta.TermF]
+docpBulletedRestCons ctx parentCol e =
+  rest = docpBulletedRest ctx parentCol
+  e +: rest
+
+docpBulletedRest : DocCtx -> Nat ->{Parse DocErr} [meta.Term meta.TermF]
+docpBulletedRest ctx parentCol =
+  match docpAttempt (do docpListSep ctx parentCol) with
+    Some _ -> docpBulletedRestItems ctx parentCol
+    None -> []
+
+docpBulletedRestItems : DocCtx -> Nat ->{Parse DocErr} [meta.Term meta.TermF]
+docpBulletedRestItems ctx parentCol =
+  item = docpBulletItem ctx parentCol
+  rest = docpBulletedRest ctx parentCol
+  item +: rest
+
+docpBulletedList : DocCtx -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpBulletedList ctx parentCol =
+  first = docpBulletItem ctx parentCol
+  rest = docpBulletedRest ctx parentCol
+  docpBulletedListProto (first +: rest)
+
+docpFst : (a, b) -> a
+docpFst p =
+  match p with
+    (a, _b) -> a
+
+docpSnd : (a, b) -> b
+docpSnd p =
+  match p with
+    (_a, b) -> b
+
+docpNumberedItemColumn : DocCtx -> (Nat, Nat) ->{Parse DocErr} (Nat, meta.Term meta.TermF)
+docpNumberedItemColumn ctx started =
+  match docpColumn ctx (docpFst started) with
+    column -> (docpSnd started, column)
+
+docpNumberedItem : DocCtx -> Nat ->{Parse DocErr} (Nat, meta.Term meta.TermF)
+docpNumberedItem ctx parentCol =
+  match docpNumberedStart ctx parentCol with
+    started -> docpNumberedItemColumn ctx started
+
+docpNumberedRestCons : DocCtx -> Nat -> (Nat, meta.Term meta.TermF) ->{Parse DocErr} [(Nat, meta.Term meta.TermF)]
+docpNumberedRestCons ctx parentCol e =
+  rest = docpNumberedRest ctx parentCol
+  e +: rest
+
+docpNumberedRest : DocCtx -> Nat ->{Parse DocErr} [(Nat, meta.Term meta.TermF)]
+docpNumberedRest ctx parentCol =
+  match docpAttempt (do docpListSep ctx parentCol) with
+    Some _ -> docpNumberedRestItems ctx parentCol
+    None -> []
+
+docpNumberedRestItems : DocCtx -> Nat ->{Parse DocErr} [(Nat, meta.Term meta.TermF)]
+docpNumberedRestItems ctx parentCol =
+  item = docpNumberedItem ctx parentCol
+  rest = docpNumberedRest ctx parentCol
+  item +: rest
+
+docpColsOnly : [(Nat, meta.Term meta.TermF)] -> [meta.Term meta.TermF]
+docpColsOnly items =
+  match items with
+    [] -> []
+    (_num, col) +: rest -> col +: docpColsOnly rest
+
+docpNumberedList : DocCtx -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpNumberedList ctx parentCol =
+  first = docpNumberedItem ctx parentCol
+  rest = docpNumberedRest ctx parentCol
+  match first with
+    (num, _col) -> docpNumberedListProto num (docpColsOnly (first +: rest))
+
+docpList : DocCtx -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpList ctx parentCol =
+  match docpAttempt (do docpBulletedList ctx parentCol) with
+    Some x -> x
+    None -> docpNumberedList ctx parentCol
+
+-- Sections, top-level elements, and the whole document.
+
+docpSectionHead : [Nat] -> Nat
+docpSectionHead sections =
+  match sections with
+    [] -> 0
+    h +: _rest -> h
+
+docpSectionTail : [Nat] -> [Nat]
+docpSectionTail sections =
+  match sections with
+    [] -> [0]
+    _h +: rest ->
+      match rest with
+        [] -> [0]
+        _ -> rest
+
+docpSectionBody : DocCtx -> Nat -> [Nat] ->{Parse DocErr} [meta.Term meta.TermF]
+docpSectionBody ctx level sections =
+  docpElemsWith ctx (level +: docpSectionTail sections)
+
+docpSectionRest : DocCtx -> [Nat] -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpSectionRest ctx sections level =
+  docpSp ctx
+  titleLeaves = docpParaLeaves ctx []
+  docpSkipSpacesAll ctx
+  body = docpSectionBody ctx level sections
+  docpSectionProto (docpParaProto titleLeaves) body
+
+docpSectionHashes : DocCtx -> [Nat] -> Nat -> [Char] ->{Parse DocErr} (meta.Term meta.TermF)
+docpSectionHashes ctx sections start hashes =
+  match hashes with
+    [] -> docpFailAt start "not a heading"
+    _ ->
+      level = docpLen hashes
+      if level <= docpSectionHead sections
+        then docpFailAt start "not a heading at this level"
+        else docpSectionRest ctx sections level
+
+docpSection : DocCtx -> [Nat] -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpSection ctx sections _listCol =
+  start = Parse.offset
+  hashes = docpTakeWhileChars ctx (c -> c == ?#)
+  docpSectionHashes ctx sections start hashes
+
+docpParaTop : DocCtx ->{Parse DocErr} (meta.Term meta.TermF)
+docpParaTop ctx =
+  leaves = docpParaLeaves ctx []
+  docpParaProto leaves
+
+docpSectionElemPara : DocCtx -> [Nat] -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpSectionElemPara ctx _sections _listCol = docpParaTop ctx
+
+docpSectionElemList : DocCtx -> [Nat] -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpSectionElemList ctx sections listCol =
+  match docpAttempt (do docpList ctx listCol) with
+    Some x -> x
+    None -> docpSectionElemPara ctx sections listCol
+
+docpSectionElemCode : DocCtx -> [Nat] -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpSectionElemCode ctx sections listCol =
+  match docpAttempt (do docpCodeBlock ctx) with
+    Some x -> x
+    None -> docpSectionElemList ctx sections listCol
+
+docpSectionElemExampleBlock : DocCtx -> [Nat] -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpSectionElemExampleBlock ctx sections listCol =
+  match docpAttempt (do docpExampleBlock ctx) with
+    Some x -> x
+    None -> docpSectionElemCode ctx sections listCol
+
+docpSectionElemEval : DocCtx -> [Nat] -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpSectionElemEval ctx sections listCol =
+  match docpAttempt (do docpEvalFence ctx) with
+    Some x -> x
+    None -> docpSectionElemExampleBlock ctx sections listCol
+
+docpSectionElem : DocCtx -> [Nat] -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
+docpSectionElem ctx sections listCol =
+  match docpAttempt (do docpSection ctx sections listCol) with
+    Some x -> x
+    None -> docpSectionElemEval ctx sections listCol
+
+docpElemsGoNext : DocCtx -> [Nat] -> [meta.Term meta.TermF] -> meta.Term meta.TermF ->{Parse DocErr} [meta.Term meta.TermF]
+docpElemsGoNext ctx sections acc elem =
+  docpSkipSpacesAll ctx
+  docpElemsGo ctx sections (elem +: acc)
+
+docpElemsGo : DocCtx -> [Nat] -> [meta.Term meta.TermF] ->{Parse DocErr} [meta.Term meta.TermF]
+docpElemsGo ctx sections acc =
+  off = Parse.offset
+  if off >= docpCtxLen ctx
+    then docpReverse acc
+    else
+      match docpAttempt (do docpSectionElem ctx sections 0) with
+        Some elem -> docpElemsGoNext ctx sections acc elem
+        None -> docpReverse acc
+
+docpElemsWith : DocCtx -> [Nat] ->{Parse DocErr} [meta.Term meta.TermF]
+docpElemsWith ctx sections =
+  docpElemsGo ctx sections []
+
+docpDoc : DocCtx ->{Parse DocErr} (meta.Term meta.TermF)
+docpDoc ctx =
+  docpSkipSpacesAll ctx
+  elems = docpElemsWith ctx [0]
+  off = Parse.offset
+  if off < docpCtxLen ctx
+    then docpFailAt off "unexpected content in doc"
+    else docpUntitledProto elems
+
+-- Error reporting: Parse errors become segment-attributed
+-- Exception failures, in the fmt provider's shape.
+
+docpRaise : Nat -> Nat -> Text -> {Exception} x
+docpRaise start segEnd msg =
+  Exception.raise
+    (io2.Failure.Failure (typeLink literal.Segment) msg (Any.Any (meta.literal.Segment.literal.Segment start segEnd)))
+
+docpClampSeg : Nat -> Nat -> Nat -> (Nat, Nat)
+docpClampSeg bodyLen start segEnd =
+  clampedStart =
+    if start >= bodyLen
+      then if bodyLen == 0 then 0 else Nat.drop bodyLen 1
+      else start
+  clampedEnd =
+    if segEnd <= clampedStart
+      then
+        if clampedStart Nat.+ 1 <= bodyLen
+          then clampedStart Nat.+ 1
+          else bodyLen
+      else segEnd
+  (clampedStart, clampedEnd)
+
+docpRaiseAt : Nat -> Nat -> Text -> {Exception} x
+docpRaiseAt bodyLen pos msg =
+  match docpClampSeg bodyLen pos (pos Nat.+ 1) with
+    (s, e) -> docpRaise s e msg
+
+docpRaiseForError : Nat -> Parse.Error DocErr -> {Exception} x
+docpRaiseForError bodyLen err =
+  match err with
+    Parse.Error.UserDefined (DocErr start segEnd msg) ->
+      match docpClampSeg bodyLen start segEnd with
+        (s, e) -> docpRaise s e msg
+    Parse.Error.Error.Expected expected (Position pos) ->
+      docpRaiseAt bodyLen pos ("expected " ++ expected)
+    Parse.Error.ExpectedCharQuery _query (Position pos) ->
+      docpRaiseAt bodyLen pos "expected character"
+    Parse.Error.ExpectedPatternMatch (Position pos) ->
+      docpRaiseAt bodyLen pos "expected pattern match"
+    Parse.Error.NotEnough _n (Position pos) ->
+      docpRaiseAt bodyLen pos "not enough input"
+    Parse.Error.In _label _pos inner ->
+      docpRaiseForError bodyLen inner
+
+docpExpand : Text -> {Exception} (meta.Term meta.TermF)
+docpExpand body =
+  ctx = docpCtxFrom body
+  match Parse.run (do docpDoc ctx) body with
+    builtin.Either.Right proto -> proto
+    builtin.Either.Left err -> docpRaiseForError (docpCtxLen ctx) err
+
+Doc2.provider : Request {abilities.Literal Doc2} a -> {Exception} a
+Doc2.provider = cases
+  { abilities.Literal.parseExpression body -> k } ->
+    handle (k (docpExpand body)) with Doc2.provider
+  { abilities.Literal.formatExpression _term -> k } ->
+    handle (k Pretty.empty) with Doc2.provider
+  { abilities.Literal.parsePattern _body -> k } ->
+    handle (k (docpRaise 0 1 "Doc2 provider: pattern forms are not supported")) with Doc2.provider
+  { abilities.Literal.formatPattern _pat -> k } ->
+    handle (k Pretty.empty) with Doc2.provider
+  { a } -> a
+

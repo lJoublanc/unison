@@ -239,9 +239,7 @@ scanTypedHandler env names uf expectedTy = case typeHeadRef expectedTy of
   Nothing -> pure (Right Nothing)
   Just href -> case typeLeafName (shadowedNamesOf names uf) href of
     Nothing -> pure (Right Nothing)
-    Just leaf
-      | leaf == "Doc2" -> pure (Right Nothing)
-      | otherwise -> do
+    Just leaf -> do
           let shadowed = shadowedNamesOf names uf
               candidateNames = [(n, r) | (n, Referent.Ref r) <- Relation.toList shadowed.terms, secondLastSegmentText n == Just leaf]
               byRef = Map.fromListWith (++) [(r, [n]) | (n, r) <- candidateNames]

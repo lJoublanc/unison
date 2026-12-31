@@ -10,6 +10,12 @@ See https://github.com/unisonweb/unison/issues/2642 for an example.
 > builtins.mergeio
 ```
 
+``` ucm :hide
+> load unison-src/transcripts-using-base/doc-provider.u
+
+> add
+```
+
 ``` unison :hide
 abilityPatterns : ()
 abilityPatterns = ()
@@ -21,9 +27,13 @@ typeLabels = 5
 
 structural type Labels = Labels
 
+docs.example1 : Doc2
 docs.example1 = {{A doc that links to the {abilityPatterns} term}}
+docs.example2 : Doc2
 docs.example2 = {{A doc that links to the {ability Patterns} ability}}
+docs.example3 : Doc2
 docs.example3 = {{A doc that links to the {typeLabels} term}}
+docs.example4 : Doc2
 docs.example4 = {{A doc that links to the {type Labels} type}}
 ```
 

@@ -14,7 +14,9 @@ Unison documentation is written in Unison and has some neat features:
 Documentation blocks start with `{{` and end with a matching `}}`. You can introduce doc blocks anywhere you'd use an expression, and you can also have anonymous documentation blocks immediately before a top-level term or type.
 
 ``` unison
+name : Doc2
 name = {{Alice}}
+d1 : Doc2
 d1 = {{ Hello there {{name}}! }}
 
 {{ An important constant, equal to @eval{ImportantConstant} }}
@@ -71,6 +73,12 @@ The `docs ImportantConstant` command will look for `ImportantConstant.doc` in th
 ## Syntax guide
 
 First, we'll load the `syntax.u` file which has examples of all the syntax:
+
+``` ucm :hide
+> load unison-src/transcripts-using-base/doc-provider.u
+
+> add
+```
 
 ``` ucm
 > load ./unison-src/transcripts-using-base/doc.md.files/syntax.u
@@ -461,8 +469,9 @@ and the rendered output using `display`:
     
     This is an aside. {{
     docAside
-      {{ Some extra detail that doesn't belong in main text. }}
-    }}
+      ({{
+      Some extra detail that doesn't belong in main text.
+      }} : Doc2) }}
     
     {{
     docCallout
@@ -478,30 +487,31 @@ and the rendered output using `display`:
     
     {{
     docBlockquote
-      {{
+      ({{
       "And what is the use of a book," thought Alice, "without
       pictures or conversation?"
       
       __Lewis Carroll, Alice's Adventures in Wonderland__
-      }} }}
+      }} : Doc2) }}
     
-    {{ docTooltip {{ Hover over me }} {{ Extra detail }} }}
+    {{
+    docTooltip ({{ Hover over me }} : Doc2) {{ Extra detail }}
+    }}
     
     {{
     docTable
-      [ [ {{
-          a
-          }}
-        , {{
-          b
-          }}
-        , {{
+      [ [ ({{ a }} : Doc2)
+        , ({{ b }} : Doc2)
+        , ({{
           A longer paragraph that will split onto multiple
           lines, such that this row occupies multiple lines in
           the rendered table.
-          }}
+          }} : Doc2)
         ]
-      , [{{ Some text }}, {{ More text }}, {{ Zounds! }}]
+      , [ ({{ Some text }} : Doc2)
+        , ({{ More text }} : Doc2)
+        , ({{ Zounds! }} : Doc2)
+        ]
       ] }}
     }}
 

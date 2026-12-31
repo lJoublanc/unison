@@ -6,6 +6,12 @@ Docs can be used as inline code comments.
 > builtins.mergeio
 ```
 
+``` ucm :hide
+> load unison-src/transcripts-using-base/doc-provider.u
+
+> add
+```
+
 ``` unison
 foo : Nat -> Nat
 foo n =
@@ -38,6 +44,7 @@ foo n =
 Note that `{{` and `}}` must be escaped within docs.
 
 ``` unison
+escaping : Doc2
 escaping = {{ Docs look `{{ like {this} }}` }}
 ```
 
@@ -64,6 +71,7 @@ escaping = {{ Docs look `{{ like {this} }}` }}
 
 ``` unison
 -- Note that -- comments are preserved within doc literals.
+commented : Doc2
 commented = {{
   example:
 
@@ -104,6 +112,7 @@ Handling of indenting in docs between the parser and pretty-printer is a bit fid
 -- The leading and trailing spaces are stripped from the stored Doc by the
 -- lexer, and one leading and trailing space is inserted again on view/edit
 -- by the pretty-printer.
+doc1 : Doc2
 doc1 = {{   hi   }}
 ```
 
@@ -132,6 +141,7 @@ doc1 = {{   hi   }}
 -- them hits the left margin (by a post-processing step in the parser).
 -- You may not notice this because the pretty-printer indents them again on
 -- view/edit.
+doc2 : Doc2
 doc2 = {{ hello
 
             - foo
@@ -167,6 +177,7 @@ doc2 = {{ hello
 ```
 
 ``` unison
+doc3 : Doc2
 doc3 = {{ When Unison identifies a paragraph, it removes any newlines from it before storing it, and then reflows the paragraph text to fit the display window on display/view/edit.
 
 For these purposes, a paragraph is any sequence of non-empty lines that have zero indent (after the unindenting mentioned above.)
@@ -219,6 +230,7 @@ Note that because of the special treatment of the first line mentioned above, wh
 ```
 
 ``` unison
+doc4 : Doc2
 doc4 = {{ Here's another example of some paragraphs.
 
           All these lines have zero indent.
@@ -257,6 +269,7 @@ doc4 = {{ Here's another example of some paragraphs.
 -- is pretty-printed not so prettily.  To fix that we'd need to get the
 -- lexer to help out with interpreting doc literal indentation (because
 -- it knows what columns the `{{` was in.)
+doc5 : Doc2
 doc5 = {{   - foo
             - bar
           and the rest. }}
@@ -281,7 +294,7 @@ doc5 = {{   - foo
   doc5 =
     {{
     * foo
-    * bar
+      * bar
     
     and the rest.
     }}
@@ -289,6 +302,7 @@ doc5 = {{   - foo
 
 ``` unison
 -- You can do the following to avoid that problem.
+doc6 : Doc2
 doc6 = {{
             - foo
             - bar
@@ -300,7 +314,6 @@ doc6 = {{
   Loading changes detected in scratch.u.
 
   + doc6 : Doc2
-      (also named doc5)
 
   Run `update` to apply these changes to your codebase.
 ```
@@ -326,6 +339,7 @@ doc6 = {{
 
 ``` unison
 -- Check empty doc works.
+empty : Doc2
 empty = {{}}
 
 expr = foo 1
@@ -352,6 +366,7 @@ expr = foo 1
 ```
 
 ``` unison
+test1 : Doc2
 test1 = {{
 The internal logic starts to get hairy when you use the reference features, for example referencing a name like {List.take}.  Internally, the text between each such usage is its own blob (blob ends here --> {List.take}), so paragraph reflow has to be aware of multiple blobs to do paragraph reflow (or, more accurately, to do the normalization step where newlines with a paragraph are removed.)
 
@@ -480,6 +495,7 @@ para line lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolo
 
 ``` unison
 -- Regression test for #1363 - preservation of spaces after @ directives in first line when unindenting
+reg1363 : Doc2
 reg1363 = {{ `{List.take} foo` bar
   baz }}
 ```
@@ -507,6 +523,7 @@ reg1363 = {{ `{List.take} foo` bar
 -- Demonstrate doc display when whitespace follows a `@source` or @eval`
 -- whose output spans multiple lines.
 
+test2 : Doc2
 test2 = {{
   Take a look at this:
 

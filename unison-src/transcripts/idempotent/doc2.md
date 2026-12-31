@@ -4,6 +4,12 @@
 > builtins.mergeio
 ```
 
+``` ucm :hide
+> load unison-src/transcripts-using-base/doc-provider.u
+
+> add
+```
+
 ``` unison :hide
 otherDoc : a -> Doc2
 otherDoc _ = {{ yo }}
@@ -119,7 +125,7 @@ Format it to check that everything pretty-prints in a valid way.
 
 ``` unison :added-by-ucm scratch.u
 otherDoc : a -> Doc2
-otherDoc _ = {{ yo }}
+otherDoc _ = {{ yo }} : Doc2
 
 otherTerm : Nat
 otherTerm = 99

@@ -4,6 +4,14 @@
 > builtins.mergeio lib.builtins
 ```
 
+``` ucm :hide
+> builtins.mergeio
+
+> load unison-src/transcripts-using-base/doc-provider.u
+
+> add
+```
+
 Unison documentation is written in Unison. Documentation is a value of the following type:
 
 ``` ucm
@@ -21,6 +29,7 @@ Unison documentation is written in Unison. Documentation is a value of the follo
 You can create these `Doc` values with ordinary code, or you can use the special syntax. A value of structural type `Doc` can be created via syntax like:
 
 ``` unison
+doc1 : Doc2
 doc1 = {{ This is some documentation.
 
 It can span multiple lines.
@@ -53,6 +62,7 @@ Syntax:
 We are going to document `List.take` using some verbiage and a few examples.
 
 ```` unison
+List.take.doc : Doc2
 List.take.doc = {{
 `List.take n xs` returns the first `n` elements of `xs`. (No need to add line breaks manually. The display command will do wrapping of text for you.  Indent any lines where you don't want it to do this.)
 
@@ -115,6 +125,5 @@ Note that if we view the source of the documentation, the various references are
 ``` ucm
 > view List.take
 
-  builtin lib.builtins.List.take :
-    lib.builtins.Nat -> [a] -> [a]
+  builtin builtin.List.take : builtin.Nat -> [a] -> [a]
 ```

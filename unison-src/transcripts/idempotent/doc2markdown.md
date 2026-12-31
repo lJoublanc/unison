@@ -2,6 +2,12 @@
 > builtins.mergeio
 ```
 
+``` ucm :hide
+> load unison-src/transcripts-using-base/doc-provider.u
+
+> add
+```
+
 ``` unison :hide
 otherDoc : a -> Doc2
 otherDoc _ = {{ yo }}

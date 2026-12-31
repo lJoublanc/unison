@@ -14,7 +14,9 @@ Unison documentation is written in Unison and has some neat features:
 Documentation blocks start with `{{` and end with a matching `}}`. You can introduce doc blocks anywhere you'd use an expression, and you can also have anonymous documentation blocks immediately before a top-level term or type.
 
 ``` unison
+name : Doc2
 name = {{Alice}}
+d1 : Doc2
 d1 = {{ Hello there {{name}}! }}
 
 {{ An important constant, equal to @eval{ImportantConstant} }}
@@ -43,6 +45,11 @@ The `docs ImportantConstant` command will look for `ImportantConstant.doc` in th
 ## Syntax guide
 
 First, we'll load the `syntax.u` file which has examples of all the syntax:
+
+``` ucm :hide
+> load unison-src/transcripts-using-base/doc-provider.u
+> add
+```
 
 ``` ucm
 > load ./unison-src/transcripts-using-base/doc.md.files/syntax.u
