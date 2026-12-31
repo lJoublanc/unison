@@ -15,7 +15,6 @@ module Unison.Syntax.TermPrinter
     prettyGivenBindingExplicit,
     prettySource,
     prettyBindingSource,
-    prettyDoc2,
     pretty0,
     literalMarkerKey,
     literalPatternKey,
@@ -63,7 +62,6 @@ import Unison.PrettyPrintEnv.FQN (Imports, Prefix, Suffix, elideFQN)
 import Unison.PrettyPrintEnv.MonadPretty
 import Unison.Reference (Reference)
 import Unison.Reference qualified as Reference
-import Unison.Referent (Referent)
 import Unison.Referent qualified as Referent
 import Unison.Syntax.HashQualified qualified as HQ (parseText, unsafeFromVar)
 import Unison.Syntax.Lexer.Unison (showEscapeChar)
@@ -77,7 +75,7 @@ import Unison.Type (Type, pattern ForallsNamed')
 import Unison.Type qualified as Type
 import Unison.Util.Bytes qualified as Bytes
 import Unison.Util.List qualified as List
-import Unison.Util.Monoid (foldMapM, intercalateMap, intercalateMapM)
+import Unison.Util.Monoid (intercalateMap)
 import Unison.Util.Pretty (ColorText, Pretty, Width)
 import Unison.Util.Pretty qualified as PP
 import Unison.Util.SyntaxText qualified as S
@@ -507,98 +505,104 @@ pretty0
           t -> pure $ l "TermPrinter:pretty0: Unhandled term: " <> l (show t)
     where
       goNormal prec tm = pretty0 (ac prec Normal im doc) tm
-      specialCases term go = do
-        prettyDoc2_ a term >>= \case
-          Just d -> pure d
-          Nothing -> case term of
-            -- @($ meta splice $) inner@ — the splice sentinel that
-            -- 'toQuotedSource' produces for @meta.Builder.Splice@ wrappers
-            -- inside a quote. Rendered back as the @${ ... }@ source
-            -- form.
-            App' (Var' v) inner
-              | Var.name v == "$ meta splice $" -> do
+      specialCases term go = case term of
+          -- @($ meta splice $) inner@ — the splice sentinel that
+          -- 'toQuotedSource' produces for @meta.Builder.Splice@ wrappers
+          -- inside a quote. Rendered back as the @${ ... }@ source
+          -- form.
+          App' (Var' v) inner
+            | Var.name v == "$ meta splice $" -> do
+                inner' <- pretty0 (ac Bottom Normal im doc) inner
+                pure
+                  ( fmt S.ControlKeyword "${"
+                      <> inner'
+                      <> fmt S.ControlKeyword "}"
+                  )
+          -- @($ literal splice $) inner@ — sentinel produced by
+          -- 'toUnisonTemplateSource' for @literal.splice@ wrappers
+          -- in @$unison@ construction code. Rendered as @{{ ... }}@.
+          App' (Var' v) inner
+            | Var.name v == "$ literal splice $" -> do
+                inner' <- pretty0 (ac Bottom Normal im doc) inner
+                pure
+                  ( fmt S.ControlKeyword "{{"
+                      <> inner'
+                      <> fmt S.ControlKeyword "}}"
+                  )
+          -- @($ literal string splice $) inner@ — sentinel produced
+          -- by 'toUnisonTemplateSource' for @$s@ string splices in
+          -- @$unison@ construction code. Rendered as @$s{{ ... }}@.
+          App' (Var' v) inner
+            | Var.name v == "$ literal string splice $" -> do
+                inner' <- pretty0 (ac Bottom Normal im doc) inner
+                pure
+                  ( fmt S.ControlKeyword "$s{{"
+                      <> inner'
+                      <> fmt S.ControlKeyword "}}"
+                  )
+          -- @($ literal spliced $) seg ty@ — sentinel produced by
+          -- 'toUnisonTemplateSource' for @$spliced@ segment splices
+          -- in @$unison@ construction code. Rendered as
+          -- @$spliced{{ seg, ty }}@.
+          App' (App' (Var' v) seg) ty
+            | Var.name v == "$ literal spliced $" -> do
+                seg' <- pretty0 (ac Bottom Normal im doc) seg
+                ty' <- pretty0 (ac Bottom Normal im doc) ty
+                pure
+                  ( fmt S.ControlKeyword "$spliced{{"
+                      <> seg'
+                      <> fmt S.ControlKeyword ", "
+                      <> ty'
+                      <> fmt S.ControlKeyword "}}"
+                  )
+          -- @($ literal list splice $) inner@ — sentinel produced by
+          -- 'toUnisonTemplateSource' for @$list@ list splices in
+          -- @$unison@ construction code. Rendered as @$list{{ ... }}@.
+          App' (Var' v) inner
+            | Var.name v == "$ literal list splice $" -> do
+                inner' <- pretty0 (ac Bottom Normal im doc) inner
+                pure
+                  ( fmt S.ControlKeyword "$list{{"
+                      <> inner'
+                      <> fmt S.ControlKeyword "}}"
+                  )
+          -- Stage 2b provenance marker:
+          -- @literal.mark expansion handlerRef@. For @$unison@,
+          -- recover the template from construction code; for
+          -- ordinary providers, use the formatted body precomputed
+          -- into the pretty-print env (keyed by 'literalMarkerKey').
+          -- Falls through to ordinary printing on any failure.
+          App' (App' (Ref' (Reference.Builtin "literal.mark")) expansion) (Ref' handlerRef) -> do
+            env <- ask
+            let fallback = ordinaryGo go
+            if handlerRef == Reference.Builtin "unison"
+              then case toUnisonTemplateSource env.ppe expansion of
+                Just inner -> do
                   inner' <- pretty0 (ac Bottom Normal im doc) inner
-                  pure
-                    ( fmt S.ControlKeyword "${"
-                        <> inner'
-                        <> fmt S.ControlKeyword "}"
-                    )
-            -- @($ literal splice $) inner@ — sentinel produced by
-            -- 'toUnisonTemplateSource' for @literal.splice@ wrappers
-            -- in @$unison@ construction code. Rendered as @{{ ... }}@.
-            App' (Var' v) inner
-              | Var.name v == "$ literal splice $" -> do
-                  inner' <- pretty0 (ac Bottom Normal im doc) inner
-                  pure
-                    ( fmt S.ControlKeyword "{{"
-                        <> inner'
-                        <> fmt S.ControlKeyword "}}"
-                    )
-            -- @($ literal string splice $) inner@ — sentinel produced
-            -- by 'toUnisonTemplateSource' for @$s@ string splices in
-            -- @$unison@ construction code. Rendered as @$s{{ ... }}@.
-            App' (Var' v) inner
-              | Var.name v == "$ literal string splice $" -> do
-                  inner' <- pretty0 (ac Bottom Normal im doc) inner
-                  pure
-                    ( fmt S.ControlKeyword "$s{{"
-                        <> inner'
-                        <> fmt S.ControlKeyword "}}"
-                    )
-            -- @($ literal spliced $) seg ty@ — sentinel produced by
-            -- 'toUnisonTemplateSource' for @$spliced@ segment splices
-            -- in @$unison@ construction code. Rendered as
-            -- @$spliced{{ seg, ty }}@.
-            App' (App' (Var' v) seg) ty
-              | Var.name v == "$ literal spliced $" -> do
-                  seg' <- pretty0 (ac Bottom Normal im doc) seg
-                  ty' <- pretty0 (ac Bottom Normal im doc) ty
-                  pure
-                    ( fmt S.ControlKeyword "$spliced{{"
-                        <> seg'
-                        <> fmt S.ControlKeyword ", "
-                        <> ty'
-                        <> fmt S.ControlKeyword "}}"
-                    )
-            -- @($ literal list splice $) inner@ — sentinel produced by
-            -- 'toUnisonTemplateSource' for @$list@ list splices in
-            -- @$unison@ construction code. Rendered as @$list{{ ... }}@.
-            App' (Var' v) inner
-              | Var.name v == "$ literal list splice $" -> do
-                  inner' <- pretty0 (ac Bottom Normal im doc) inner
-                  pure
-                    ( fmt S.ControlKeyword "$list{{"
-                        <> inner'
-                        <> fmt S.ControlKeyword "}}"
-                    )
-            -- Stage 2b provenance marker:
-            -- @literal.mark expansion handlerRef@. For @$unison@,
-            -- recover the template from construction code; for
-            -- ordinary providers, use the formatted body precomputed
-            -- into the pretty-print env (keyed by 'literalMarkerKey').
-            -- Falls through to ordinary printing on any failure.
-            App' (App' (Ref' (Reference.Builtin "literal.mark")) expansion) (Ref' handlerRef) -> do
-              env <- ask
-              let fallback = notDoc go
-              if handlerRef == Reference.Builtin "unison"
-                then case toUnisonTemplateSource env.ppe expansion of
-                  Just inner -> do
-                    inner' <- pretty0 (ac Bottom Normal im doc) inner
-                    pure (PP.group (fmt S.ControlKeyword "$unison{{" <> inner' <> fmt S.ControlKeyword "}}"))
-                  Nothing -> fallback
-                else case Map.lookup (literalMarkerKey term) (PrettyPrintEnv.literalFormats env.ppe) of
-                  Just body ->
-                    pure (PP.group (fmt S.DocDelimiter "{{" <> body <> fmt S.DocDelimiter "}}"))
-                  Nothing -> fallback
-            _ -> do
-              env <- ask
-              case toQuotedSource env.ppe term of
+                  pure (PP.group (fmt S.ControlKeyword "$unison{{" <> inner' <> fmt S.ControlKeyword "}}"))
+                Nothing -> fallback
+              else case Map.lookup (literalMarkerKey term) (PrettyPrintEnv.literalFormats env.ppe) of
+                Just body ->
+                  pure (PP.group (fmt S.DocDelimiter "{{" <> body <> fmt S.DocDelimiter "}}"))
+                Nothing -> fallback
+          _ -> do
+            env <- ask
+            -- Legacy unmarked terms with a precomputed format (the
+            -- Doc2 routing of decision D6: @computeLiteralFormats@
+            -- synthesises formats for unmarked Doc2-shaped terms by
+            -- running the registered provider) print as bare forms.
+            -- Without such an entry they fall through to ordinary
+            -- printing of the raw constructor applications.
+            case legacyLiteralFormat env.ppe term of
+              Just body ->
+                pure (PP.group (fmt S.DocDelimiter "{{" <> body <> fmt S.DocDelimiter "}}"))
+              Nothing -> case toQuotedSource env.ppe term of
                 Just inner -> do
                   inner' <- pretty0 (ac Bottom Normal im doc) inner
                   pure (PP.group (fmt S.ControlKeyword "[| " <> inner' <> fmt S.ControlKeyword " |]"))
-                Nothing -> notDoc go
+                Nothing -> ordinaryGo go
         where
-          notDoc go = do
+          ordinaryGo go = do
             env <- ask
             let -- This predicate controls which binary functions we render as infix
                 -- operators. At the moment the policy is just to render symbolic
@@ -2370,398 +2374,6 @@ toBytes (App' (Builtin' "Bytes.fromList") (List' bs)) =
     go _ = Nothing
 toBytes _ = Nothing
 
--- | Pretty-print a Doc2 (if the term is a Doc2). As a convenience, strips type annotation (if any).
-prettyDoc2 :: (Var v) => PrettyPrintEnv -> Term2 v at ap v a -> Maybe (Pretty SyntaxText)
-prettyDoc2 ppe =
-  \(stripAnn -> doc) ->
-    runPretty (avoidShadowing doc ppe) (prettyDoc2_ emptyAc (printAnnotate ppe doc))
-  where
-    stripAnn = \case
-      Ann' t _ -> t
-      t -> t
-
-prettyDoc2_ ::
-  forall v m.
-  (MonadPretty v m) =>
-  AmbientContext ->
-  Term3 v PrintAnnotation ->
-  m (Maybe (Pretty SyntaxText))
-prettyDoc2_ ac tm = do
-  env <- ask
-  let brace p =
-        if PP.isMultiLine p
-          then fmt S.DocDelimiter "{{" <> PP.newline <> p <> PP.newline <> fmt S.DocDelimiter "}}"
-          else fmt S.DocDelimiter "{{" <> PP.softbreak <> p <> PP.softbreak <> fmt S.DocDelimiter "}}"
-      bail tm = brace <$> pretty0 ac tm
-      contains :: Char -> Pretty SyntaxText -> Bool
-      contains c p =
-        PP.toPlain 0 (PP.syntaxToColor p)
-          & Text.elem c
-      -- Finds the longest run of a character and return one bigger than that
-      longestRun c s =
-        case filter (\s -> Text.take 2 s == Text.pack [c, c]) $
-          Text.group (PP.toPlain 0 $ PP.syntaxToColor s) of
-          [] -> 2
-          x -> 1 + maximum (map Text.length x)
-      oneMore c inner = replicate (longestRun c inner) c
-      makeFence inner = PP.string $ replicate (max 3 $ longestRun '`' inner) '`'
-      go :: Width -> Term3 v PrintAnnotation -> m (Pretty SyntaxText)
-      go hdr = \case
-        (toDocTransclude env.ppe -> Just d) ->
-          bail d
-        (toDocUntitledSection env.ppe -> Just ds) ->
-          sepBlankline ds
-        (toDocSection env.ppe -> Just (title, ds)) -> do
-          prettyTitle <- rec title
-          prettyDs <- intercalateMapM "\n\n" (go (hdr + 1)) ds
-          pure $
-            PP.lines
-              [ PP.string (replicate (PP.widthToInt hdr) '#') <> " " <> prettyTitle,
-                "",
-                PP.indentN (hdr + 1) prettyDs
-              ]
-        (toDocParagraph env.ppe -> Just ds) ->
-          PP.wrap . mconcat <$> traverse rec ds
-        (toDocBulletedList env.ppe -> Just ds) -> do
-          PP.lines <$> traverse item ds
-          where
-            item d = ("* " <>) . PP.indentAfterNewline "  " <$> rec d
-        (toDocNumberedList env.ppe -> Just (n, ds)) ->
-          PP.column2 <$> traverse item (zip [n ..] ds)
-          where
-            item (n, d) = (PP.group (PP.shown n <> "."),) <$> rec d
-        (toDocWord env.ppe -> Just t) ->
-          pure $ PP.text t
-        (toDocCode env.ppe -> Just d) -> do
-          inner <- rec d
-          let quotes =
-                -- Prefer ` if there aren't any in the inner text,
-                -- otherwise use one more than the longest run of ' in the inner text
-                if contains '`' inner
-                  then PP.string $ oneMore '\'' inner
-                  else PP.string "`"
-          pure $ PP.group $ quotes <> inner <> quotes
-        (toDocJoin env.ppe -> Just ds) -> foldMapM rec ds
-        (toDocItalic env.ppe -> Just d) -> do
-          inner <- rec d
-          let underscores = PP.string $ oneMore '_' inner
-          pure $ PP.group $ underscores <> inner <> underscores
-        (toDocBold env.ppe -> Just d) -> do
-          inner <- rec d
-          let stars = PP.string $ oneMore '*' inner
-          pure $ PP.group $ stars <> inner <> stars
-        (toDocStrikethrough env.ppe -> Just d) -> do
-          inner <- rec d
-          let quotes = PP.string $ oneMore '~' inner
-          pure $ PP.group $ quotes <> inner <> quotes
-        (toDocGroup env.ppe -> Just d) ->
-          PP.group <$> rec d
-        (toDocColumn env.ppe -> Just ds) ->
-          PP.lines <$> traverse rec ds
-        (toDocNamedLink env.ppe -> Just (name, target)) ->
-          do
-            name' <- rec name
-            target' <- rec target
-            pure $ PP.group $ "[" <> name' <> "](" <> target' <> ")"
-        (toDocLink env.ppe -> Just e) -> pure . PP.group $ case e of
-          Left r -> "{type " <> tyName r <> "}"
-          Right r -> "{" <> tmName r <> "}"
-        (toDocEval env.ppe -> Just tm) ->
-          do
-            inner <- pretty0 ac tm
-            let fence = makeFence inner
-            pure $ PP.lines [fence, inner, fence]
-        (toDocEvalInline env.ppe -> Just tm) ->
-          do
-            inner <- pretty0 ac tm
-            pure $ "@eval{" <> inner <> "}"
-        (toDocExample env.ppe -> Just tm) ->
-          do
-            inner <- pretty0 ac tm
-            pure $ "``" <> inner <> "``"
-        (toDocExampleBlock env.ppe -> Just tm) ->
-          do
-            inner <- pretty0 ac' tm
-            let fence = makeFence inner
-            pure $ PP.lines ["@typecheck " <> fence, inner, fence]
-          where
-            ac' = ac {elideUnit = True}
-        (toDocSource env.ppe -> Just es) ->
-          pure . PP.group $ "    @source{" <> intercalateMap ", " go es <> "}"
-          where
-            go (Left r, _anns) = "type " <> tyName r
-            go (Right r, _anns) = tmName r
-        (toDocFoldedSource env.ppe -> Just es) ->
-          pure . PP.group $ "    @foldedSource{" <> intercalateMap ", " go es <> "}"
-          where
-            go (Left r, _anns) = "type " <> tyName r
-            go (Right r, _anns) = tmName r
-        (toDocSignatureInline env.ppe -> Just tm) ->
-          pure . PP.group $ "@inlineSignature{" <> tmName tm <> "}"
-        (toDocSignature env.ppe -> Just tms) ->
-          let name = if length tms == 1 then "@signature" else "@signatures"
-           in pure . PP.group $ "    " <> name <> "{" <> intercalateMap ", " tmName tms <> "}"
-        (toDocCodeBlock env.ppe -> Just (typ, txt)) ->
-          pure $
-            let txt' = PP.text txt
-                fence = makeFence txt'
-             in PP.group $
-                  PP.lines
-                    [ fence <> " " <> PP.text typ,
-                      PP.group txt',
-                      fence
-                    ]
-        (toDocVerbatim env.ppe -> Just txt) ->
-          pure $
-            PP.group $
-              PP.lines
-                [ "'''",
-                  PP.group $ PP.text txt,
-                  "'''"
-                ]
-        -- todo : emit fewer gratuitous columns, maybe a wrapIfMany combinator
-        tm -> bail tm
-        where
-          im = imports ac
-          tyName r = styleHashQualified'' (fmt $ S.TypeReference (PrettyPrintEnv.typeFQN env.ppe r) r) . elideFQN im $ PrettyPrintEnv.typeName env.ppe r
-          tmName r = styleHashQualified'' (fmt $ S.TermReference (PrettyPrintEnv.termFQN env.ppe r) r) . elideFQN im $ PrettyPrintEnv.termName env.ppe r
-          rec = go hdr
-          sepBlankline = intercalateMapM "\n\n" rec
-  case tm of
-    -- these patterns can introduce a {{ .. }} block
-    (toDocUntitledSection env.ppe -> Just _) -> Just . brace <$> go 1 tm
-    (toDocSection env.ppe -> Just _) -> Just . brace <$> go 1 tm
-    (toDocParagraph env.ppe -> Just _) -> Just . brace <$> go 1 tm
-    _ -> pure Nothing
-
-toDocJoin :: PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe [Term3 v PrintAnnotation]
-toDocJoin ppe (App' (Ref' r) (List' tms))
-  | nameEndsWith ppe ".docJoin" r = Just (toList tms)
-toDocJoin _ _ = Nothing
-
-toDocUntitledSection :: PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe [Term3 v PrintAnnotation]
-toDocUntitledSection ppe (App' (Ref' r) (List' tms))
-  | nameEndsWith ppe ".docUntitledSection" r = Just (toList tms)
-toDocUntitledSection _ _ = Nothing
-
-toDocColumn :: PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe [Term3 v PrintAnnotation]
-toDocColumn ppe (App' (Ref' r) (List' tms))
-  | nameEndsWith ppe ".docColumn" r = Just (toList tms)
-toDocColumn _ _ = Nothing
-
-toDocGroup :: PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe (Term3 v PrintAnnotation)
-toDocGroup ppe (App' (Ref' r) doc)
-  | nameEndsWith ppe ".docGroup" r = Just doc
-toDocGroup _ _ = Nothing
-
-toDocWord :: PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe Text
-toDocWord ppe (App' (Ref' r) (Text' txt))
-  | nameEndsWith ppe ".docWord" r = Just txt
-toDocWord _ _ = Nothing
-
-toDocBold :: PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe (Term3 v PrintAnnotation)
-toDocBold ppe (App' (Ref' r) doc)
-  | nameEndsWith ppe ".docBold" r = Just doc
-toDocBold _ _ = Nothing
-
-toDocCode :: PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe (Term3 v PrintAnnotation)
-toDocCode ppe (App' (Ref' r) doc)
-  | nameEndsWith ppe ".docCode" r = Just doc
-toDocCode _ _ = Nothing
-
-toDocCodeBlock :: PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe (Text, Text)
-toDocCodeBlock ppe (Apps' (Ref' r) [Text' typ, Text' txt])
-  | nameEndsWith ppe ".docCodeBlock" r = Just (typ, txt)
-toDocCodeBlock _ _ = Nothing
-
-toDocVerbatim :: PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe Text
-toDocVerbatim ppe (App' (Ref' r) (toDocWord ppe -> Just txt))
-  | nameEndsWith ppe ".docVerbatim" r = Just txt
-toDocVerbatim _ _ = Nothing
-
-toDocEval :: (Var v) => PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe (Term3 v PrintAnnotation)
-toDocEval ppe (App' (Ref' r) (DDelay' tm))
-  | nameEndsWith ppe ".docEval" r = Just tm
-  | r == _oldDocEval = Just tm
-toDocEval _ _ = Nothing
-
--- Old hashes for docEval, docEvalInline w/ incorrect type signatures.
--- They are still used by some existing docs so the pretty-printer
--- recognizes it.
---
--- See https://github.com/unisonweb/unison/issues/2238
-_oldDocEval, _oldDocEvalInline :: Reference
-_oldDocEval = Reference.unsafeFromText "#m2bmkdos2669tt46sh2gf6cmb4td5le8lcqnmsl9nfaqiv7s816q8bdtjdbt98tkk11ejlesepe7p7u8p0asu9758gdseffh0t78m2o"
-_oldDocEvalInline = Reference.unsafeFromText "#7pjlvdu42gmfvfntja265dmi08afk08l54kpsuu55l9hq4l32fco2jlrm8mf2jbn61esfsi972b6e66d9on4i5bkmfchjdare1v5npg"
-
--- for docs, we consider a delay to be any function that ignores its arg
-pattern DDelay' :: (Var v) => Term2 vt at ap v a -> Term2 vt at ap v a
-pattern DDelay' body <- (unDDelay -> Just body)
-
-unDDelay :: (Var v) => Term2 vt at ap v a -> Maybe (Term2 vt at ap v a)
-unDDelay tm = case ABT.out tm of
-  ABT.Tm (Lam (ABT.Term _ _ (ABT.Abs v body)))
-    | Set.notMember v (ABT.freeVars body) -> Just body
-  _ -> Nothing
-
-toDocEvalInline :: (Var v) => PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe (Term3 v PrintAnnotation)
-toDocEvalInline ppe (App' (Ref' r) (DDelay' tm))
-  | nameEndsWith ppe ".docEvalInline" r = Just tm
-  | r == _oldDocEvalInline = Just tm
-toDocEvalInline _ _ = Nothing
-
-toDocExample, toDocExampleBlock :: (Var v) => PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe (Term3 v PrintAnnotation)
-toDocExample = toDocExample' ".docExample"
-toDocExampleBlock = toDocExample' ".docExampleBlock"
-
-toDocExample' :: (Var v) => Text -> PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe (Term3 v PrintAnnotation)
-toDocExample' suffix ppe (Apps' (Ref' r) [Nat' n, l@(LamsNamed' vs tm)])
-  | nameEndsWith ppe suffix r,
-    ABT.freeVars l == mempty,
-    ok tm =
-      Just (lamWithoutBindingAnns (ABT.annotation l) (drop (fromIntegral n + 1) vs) tm)
-  where
-    ok (Apps' f _) = ABT.freeVars f == mempty
-    ok tm = ABT.freeVars tm == mempty
-toDocExample' _ _ _ = Nothing
-
-toDocTransclude :: PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe (Term3 v PrintAnnotation)
-toDocTransclude ppe (App' (Ref' r) tm)
-  | nameEndsWith ppe ".docTransclude" r = Just tm
-toDocTransclude _ _ = Nothing
-
-toDocLink :: (Var v) => PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe (Either Reference Referent)
-toDocLink ppe (App' (Ref' r) tm)
-  | nameEndsWith ppe ".docLink" r = case tm of
-      (toDocEmbedTermLink ppe -> Just tm) -> Just (Right tm)
-      (toDocEmbedTypeLink ppe -> Just tm) -> Just (Left tm)
-      _ -> Nothing
-toDocLink _ _ = Nothing
-
-toDocNamedLink :: PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe (Term3 v PrintAnnotation, Term3 v PrintAnnotation)
-toDocNamedLink ppe (Apps' (Ref' r) [name, target])
-  | nameEndsWith ppe ".docNamedLink" r = Just (name, target)
-toDocNamedLink _ _ = Nothing
-
-toDocItalic :: PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe (Term3 v PrintAnnotation)
-toDocItalic ppe (App' (Ref' r) doc)
-  | nameEndsWith ppe ".docItalic" r = Just doc
-toDocItalic _ _ = Nothing
-
-toDocStrikethrough :: PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe (Term3 v PrintAnnotation)
-toDocStrikethrough ppe (App' (Ref' r) doc)
-  | nameEndsWith ppe ".docStrikethrough" r = Just doc
-toDocStrikethrough _ _ = Nothing
-
-toDocParagraph :: PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe [Term3 v PrintAnnotation]
-toDocParagraph ppe (App' (Ref' r) (List' tms))
-  | nameEndsWith ppe ".docParagraph" r = Just (toList tms)
-toDocParagraph _ _ = Nothing
-
-toDocEmbedTermLink :: (Var v) => PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe Referent
-toDocEmbedTermLink ppe (App' (Ref' r) (DDelay' (Referent' tm)))
-  | nameEndsWith ppe ".docEmbedTermLink" r = Just tm
-toDocEmbedTermLink _ _ = Nothing
-
-toDocEmbedTypeLink :: PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe Reference
-toDocEmbedTypeLink ppe (App' (Ref' r) (TypeLink' typeref))
-  | nameEndsWith ppe ".docEmbedTypeLink" r = Just typeref
-toDocEmbedTypeLink _ _ = Nothing
-
-toDocSourceAnnotations :: (Var v) => PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe [Referent]
-toDocSourceAnnotations _ppe _tm = Just [] -- todo fetch annotations
-
-toDocSourceElement :: (Var v) => PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe (Either Reference Referent, [Referent])
-toDocSourceElement ppe (Apps' (Ref' r) [tm, toDocSourceAnnotations ppe -> Just annotations])
-  | nameEndsWith ppe ".docSourceElement" r =
-      (,annotations) <$> ok tm
-  where
-    ok tm =
-      Right <$> toDocEmbedTermLink ppe tm
-        <|> Left <$> toDocEmbedTypeLink ppe tm
-toDocSourceElement _ _ = Nothing
-
-toDocSource' ::
-  (Var v) =>
-  Text ->
-  PrettyPrintEnv ->
-  Term3 v PrintAnnotation ->
-  Maybe [(Either Reference Referent, [Referent])]
-toDocSource' suffix ppe (App' (Ref' r) (List' tms))
-  | nameEndsWith ppe suffix r =
-      case [tm | Just tm <- toDocSourceElement ppe <$> toList tms] of
-        tms' | length tms' == length tms -> Just tms'
-        _ -> Nothing
-toDocSource' _ _ _ = Nothing
-
-toDocSource,
-  toDocFoldedSource ::
-    (Var v) =>
-    PrettyPrintEnv ->
-    Term3 v PrintAnnotation ->
-    Maybe [(Either Reference Referent, [Referent])]
-toDocSource = toDocSource' ".docSource"
-toDocFoldedSource = toDocSource' ".docFoldedSource"
-
-toDocSignatureInline :: (Var v) => PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe Referent
-toDocSignatureInline ppe (App' (Ref' r) (toDocEmbedSignatureLink ppe -> Just tm))
-  | nameEndsWith ppe ".docSignatureInline" r = Just tm
-toDocSignatureInline _ _ = Nothing
-
-toDocEmbedSignatureLink :: (Var v) => PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe Referent
-toDocEmbedSignatureLink ppe (App' (Ref' r) (DDelay' (Referent' tm)))
-  | nameEndsWith ppe ".docEmbedSignatureLink" r = Just tm
-toDocEmbedSignatureLink _ _ = Nothing
-
--- toDocEmbedAnnotation :: PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe (Term3 v PrintAnnotation)
--- toDocEmbedAnnotation ppe (App' (Ref' r) tm)
---   | nameEndsWith ppe ".docEmbedAnnotation" r = Just tm
--- toDocEmbedAnnotation _ _ = Nothing
-
--- toDocEmbedAnnotations :: PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe [Term3 v PrintAnnotation]
--- toDocEmbedAnnotations ppe (App' (Ref' r) (List' tms))
---   | nameEndsWith ppe ".docEmbedAnnotations" r =
---     case [ann | Just ann <- toDocEmbedAnnotation ppe <$> toList tms] of
---       tms' | length tms' == length tms -> Just tms'
---       _ -> Nothing
--- toDocEmbedAnnotations _ _ = Nothing
-
-toDocSignature :: (Var v) => PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe [Referent]
-toDocSignature ppe (App' (Ref' r) (List' tms))
-  | nameEndsWith ppe ".docSignature" r =
-      case [tm | Just tm <- toDocEmbedSignatureLink ppe <$> toList tms] of
-        tms' | length tms' == length tms -> Just tms'
-        _ -> Nothing
-toDocSignature _ _ = Nothing
-
-toDocBulletedList :: PrettyPrintEnv -> Term3 v PrintAnnotation -> Maybe [Term3 v PrintAnnotation]
-toDocBulletedList ppe (App' (Ref' r) (List' tms))
-  | nameEndsWith ppe ".docBulletedList" r = Just (toList tms)
-toDocBulletedList _ _ = Nothing
-
-toDocNumberedList ::
-  PrettyPrintEnv ->
-  Term3 v PrintAnnotation ->
-  Maybe (Word64, [Term3 v PrintAnnotation])
-toDocNumberedList ppe (Apps' (Ref' r) [Nat' n, List' tms])
-  | nameEndsWith ppe ".docNumberedList" r = Just (n, toList tms)
-toDocNumberedList _ _ = Nothing
-
-toDocSection ::
-  PrettyPrintEnv ->
-  Term3 v PrintAnnotation ->
-  Maybe (Term3 v PrintAnnotation, [Term3 v PrintAnnotation])
-toDocSection ppe (Apps' (Ref' r) [title, List' tms])
-  | nameEndsWith ppe ".docSection" r = Just (title, toList tms)
-toDocSection _ _ = Nothing
-
-nameEndsWith :: PrettyPrintEnv -> Text -> Reference -> Bool
-nameEndsWith ppe suffix r = case PrettyPrintEnv.termName ppe (Referent.Ref r) of
-  HQ.NameOnly n ->
-    let tn = Name.toText n
-     in tn == Text.drop 1 suffix || Text.isSuffixOf suffix tn
-  _ -> False
-
 -- | Match a constructor reference by name, tolerant of PPE
 -- shortening. Suffix is the fully-qualified tail (no leading dot,
 -- e.g. @"meta.Term.Term"@); we accept the PPE-printed name if it is
@@ -3093,6 +2705,27 @@ toQuotedSource ppe = \case
         | ctorNameEndsWith ppe "meta.Reference.ReferenceBuiltin" cr CT.Data ->
             Just (var a (Var.named name))
       _ -> Nothing
+
+pattern DDelay' :: (Var v) => Term2 vt at ap v a -> Term2 vt at ap v a
+pattern DDelay' body <- (unDDelay -> Just body)
+
+unDDelay :: (Var v) => Term2 vt at ap v a -> Maybe (Term2 vt at ap v a)
+unDDelay tm = case ABT.out tm of
+  ABT.Tm (Lam (ABT.Term _ _ (ABT.Abs v body)))
+    | Set.notMember v (ABT.freeVars body) -> Just body
+  _ -> Nothing
+
+-- | A precomputed literal format for an unmarked term, keyed by
+-- 'literalMarkerKey' (legacy Doc2 routing, decision D6). The
+-- hosting command synthesises such entries by running a
+-- registered provider's @formatExpression@ on the term itself;
+-- without an entry the term prints through ordinary printing.
+legacyLiteralFormat :: (Var v) => PrettyPrintEnv -> Term2 vt at ap v a -> Maybe (Pretty SyntaxText)
+legacyLiteralFormat ppe tm
+  | Map.null formats = Nothing
+  | otherwise = Map.lookup (literalMarkerKey tm) formats
+  where
+    formats = PrettyPrintEnv.literalFormats ppe
 
 -- | Canonical key for a stage 2b literal marker application,
 -- used to match formatted bodies precomputed by the hosting

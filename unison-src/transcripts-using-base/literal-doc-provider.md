@@ -1,24 +1,38 @@
-# literal-doc-provider: the Doc2 provider's parse half
+# literal-doc-provider: the Doc2 provider's parse and format halves
 
-Phase 3 of the Doc-to-literal migration
-(`tlm/doc-literal-migration-plan.md` §9 item 3, issue
-lJoublanc/unison#34): a registered `Doc2.*` handler now handles
-bare `{{...}}` forms in `Doc2`-typed positions (the `Doc2`
-exclusion in `scanTypedHandler` is removed). `Doc2.provider`,
-defined in `doc-provider.u` next to this transcript (a vendored
-subset of `@rlmark/parsing` 3.0.0 plus the provider), parses the
-body on the `Parse` ability and claims splices for the
-code-bearing forms: transclusions, `@eval` (inline and fenced),
-`@typecheck` fences, examples, and type links. Term links splice
-as ordinary terms, which parse to the same delayed reference
-terms the built-in parser stores. `formatExpression` declines
-(`Pretty.empty`), so stored documents keep printing through the
-built-in `prettyDoc2_` until phase 4; refreshing a definition
-below therefore shows the same facsimile either way, and the
-watches here compare evaluated values instead.
+Phase 3 implemented the parse half (`parseExpression`); phase 4
+adds the format half (`formatExpression`, plan section 9 item
+4). A registered `Doc2.*` handler now handles bare `{{...}}`
+forms in `Doc2`-typed positions (the `Doc2` exclusion in
+`scanTypedHandler` is removed). `Doc2.provider`, defined in
+`doc-provider.u` next to this transcript (a vendored subset of
+`@rlmark/parsing` 3.0.0 plus the provider), parses the body on
+the `Parse` ability and claims splices for the code-bearing
+forms: transclusions, `@eval` (inline and fenced),
+`@typecheck` fences, examples, and type links. Term links
+splice as ordinary terms, which parse to the same delayed
+reference terms the built-in parser stores.
+
+`formatExpression` reconstructs the markdown surface from a
+stored expansion, rendering embedded terms exclusively with
+the builtin `literal.unparse` primop (decision D9), which
+decodes a `meta.Term` via the proto-term decoder (terms with
+client free variables are accepted) and prints it with
+TermPrinter under a builtin-names-only PPE. A definition
+parsed by the provider earns its provenance marker only when
+the formatted body reparses to the identical expansion
+(width-zero round-trip check), so the `view` facsimiles below
+prove the round-trip for every inner form. Unmarked legacy
+documents (parsed by the built-in fallback, before the
+provider was loaded or in unannotated positions) are routed
+through the same formatter at view time (decision D6); with
+no provider registered they print as raw Doc2 applications,
+shown by the first `view` below.
 
 Before the provider is loaded, bare forms keep their built-in
-meaning (the fallback stays until a later phase):
+meaning (the fallback stays until a later phase), and a legacy
+document views as raw Doc2 applications, because the Haskell
+facsimile printer is gone (decision D6):
 
 ```unison
 fallbackBare = {{Hello **world**}}
@@ -35,6 +49,10 @@ scratch/main> add
 > fallbackBare
 > fallbackAnnotated
 > fallbackBare == fallbackAnnotated
+```
+
+```ucm
+scratch/main> view fallbackAnnotated
 ```
 
 ```ucm :hide
@@ -248,10 +266,60 @@ scratch/main> add
 > richAnnotated == richBare
 ```
 
-Refreshing a definition parsed by the provider reprints it
-through `prettyDoc2_` (no marker is earned while
-`formatExpression` declines), so view output is unchanged:
+`literal.unparse` renders a `meta.Term` value as source text
+(and is what the provider's formatter uses for embedded
+terms, inside the sandbox):
+
+```unison
+> literal.unparse $unison{{ 1 Nat.+ 2 }}
+> literal.unparse $unison{{ (x -> x Nat.+ 1) }}
+```
+
+An `@eval` segment mentioning an enclosing local binder
+splices a term with a client free variable; formatting it
+back through the proto-term decoder accepts the free
+variable, and the width-zero round-trip check earns the
+marker:
+
+```unison
+evalLocal : Doc2
+evalLocal =
+  y = 41
+  {{result @eval{y Nat.+ 1}}}
+```
 
 ```ucm
-scratch/main> view richAnnotated
+scratch/main> add
+```
+
+Definitions parsed by the provider print back through its
+`formatExpression` (the round-trip check passed at `add`
+time, or the raw expansion would print instead). The legacy
+`richBare` and `fallbackAnnotated` documents, which carry no
+marker, are routed through the same formatter at view time:
+
+```ucm
+scratch/main> view richAnnotated richBare fallbackAnnotated evalLocal
+```
+
+Every inner form's facsimile proves its width-zero
+round-trip (a failed reparse would lose the marker and print
+the raw expansion):
+
+```ucm
+scratch/main> view basic headingDoc listDoc codeSpans exampleDoc linksDoc transcludeDoc evalInlineDoc evalFenceDoc typecheckDoc sourceDoc fenceDoc latexDoc verbatimDoc emptyDoc unicodeDoc
+```
+
+The printed form reloads as a bare form with no change (the
+view-edit-load round-trip):
+
+```unison
+richAnnotated : Doc2
+richAnnotated = {{Hello **world** {eqTarget} @eval{1 Nat.+ 2} @source{eqTarget, type EqType} end}}
+
+> richAnnotated == richBare
+```
+
+```ucm
+scratch/main> add
 ```

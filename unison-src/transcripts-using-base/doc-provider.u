@@ -1,6 +1,6 @@
--- Doc2 literal provider source (phase 3 of the Doc-to-Literal
--- migration, issue lJoublanc/unison#34): the parseExpression half
--- of a Doc2 literal provider, written against @rlmark/parsing
+-- Doc2 literal provider source (phases 3-4 of the Doc-to-Literal
+-- migration, issue lJoublanc/unison#34): parseExpression and
+-- formatExpression halves of a Doc2 literal provider, written against @rlmark/parsing
 -- 3.0.0. Load with: builtins.mergeio, then load this file, then add.
 -- (In transcripts-using-base the _base.md prelude has already run
 -- builtins.mergeio and loaded base.u; loading this file after that
@@ -27,9 +27,10 @@
 -- references, which resolve in both environments.
 --
 -- The second section is the provider itself: Doc2.provider plus
--- docp-prefixed helpers. formatExpression declines (Pretty.empty),
--- so stored documents keep printing through the built-in
--- prettyDoc2_ until phase 4. Fences are pass-through shapes (plan
+-- docp-prefixed helpers. formatExpression (phase 4) reconstructs
+-- the markdown surface from the expansion, rendering embedded
+-- terms with the builtin literal.unparse primop; unrecognised
+-- shapes decline (Pretty.empty). Fences are pass-through shapes (plan
 -- section 4): a latex fence becomes
 -- Special (EmbedInline (Any (LaTeXInline body))) and every other
 -- language (including mermaid) becomes CodeBlock lang body, with
@@ -1043,15 +1044,47 @@ docpStartsWithAnyGo stops =
 docpStartsWithAny : [Text] ->{Parse DocErr} Boolean
 docpStartsWithAny stops = docpStartsWithAnyGo stops
 
-docpSkipSpacesAll : DocCtx ->{Parse DocErr} ()
-docpSkipSpacesAll ctx =
-  skipped = docpSkipWhileChars ctx docpIsSpaceChar
+-- Pattern-based run takes (phase 4): the per-character
+-- mark/take/reset loop in the interpreter is the parse hot
+-- path on prose-heavy documents in the sandbox; CharQuery
+-- patterns run as one foreign Pattern.run per run instead.
+-- The queries below are exactly the docpIsSpaceChar /
+-- docpIsNameChar / digit / letter character classes.
+
+docpSpaceQuery : Parse.CharQuery
+docpSpaceQuery = Parse.CharQuery.OneOf (Text.fromCharList [Char.fromNat 32, Char.fromNat 9, Char.fromNat 10, Char.fromNat 13, Char.fromNat 11, Char.fromNat 12, Char.fromNat 133, Char.fromNat 160, Char.fromNat 5760, Char.fromNat 8232, Char.fromNat 8233, Char.fromNat 8239, Char.fromNat 8287, Char.fromNat 12288, Char.fromNat 8192, Char.fromNat 8193, Char.fromNat 8194, Char.fromNat 8195, Char.fromNat 8196, Char.fromNat 8197, Char.fromNat 8198, Char.fromNat 8199, Char.fromNat 8200, Char.fromNat 8201, Char.fromNat 8202])
+
+docpNonNewlineSpaceQuery : Parse.CharQuery
+docpNonNewlineSpaceQuery = Parse.CharQuery.OneOf (Text.fromCharList [Char.fromNat 32, Char.fromNat 9, Char.fromNat 11, Char.fromNat 12, Char.fromNat 133, Char.fromNat 160, Char.fromNat 5760, Char.fromNat 8232, Char.fromNat 8233, Char.fromNat 8239, Char.fromNat 8287, Char.fromNat 12288, Char.fromNat 8192, Char.fromNat 8193, Char.fromNat 8194, Char.fromNat 8195, Char.fromNat 8196, Char.fromNat 8197, Char.fromNat 8198, Char.fromNat 8199, Char.fromNat 8200, Char.fromNat 8201, Char.fromNat 8202])
+
+docpNonSpaceQuery : Parse.CharQuery
+docpNonSpaceQuery = Parse.CharQuery.Ranges [(Char.fromNat 0, Char.fromNat 8), (Char.fromNat 14, Char.fromNat 31), (Char.fromNat 33, Char.fromNat 132), (Char.fromNat 134, Char.fromNat 159), (Char.fromNat 161, Char.fromNat 5759), (Char.fromNat 5761, Char.fromNat 8191), (Char.fromNat 8203, Char.fromNat 8231), (Char.fromNat 8234, Char.fromNat 8238), (Char.fromNat 8240, Char.fromNat 8286), (Char.fromNat 8288, Char.fromNat 12287), (Char.fromNat 12289, Char.fromNat 1114111)]
+
+docpNameQuery : Parse.CharQuery
+docpNameQuery = Parse.CharQuery.Ranges [(Char.fromNat 0, Char.fromNat 8), (Char.fromNat 14, Char.fromNat 31), (Char.fromNat 33, Char.fromNat 39), (Char.fromNat 42, Char.fromNat 43), (Char.fromNat 45, Char.fromNat 63), (Char.fromNat 65, Char.fromNat 90), (Char.fromNat 92, Char.fromNat 92), (Char.fromNat 94, Char.fromNat 122), (Char.fromNat 124, Char.fromNat 124), (Char.fromNat 126, Char.fromNat 132), (Char.fromNat 134, Char.fromNat 159), (Char.fromNat 161, Char.fromNat 5759), (Char.fromNat 5761, Char.fromNat 8191), (Char.fromNat 8203, Char.fromNat 8231), (Char.fromNat 8234, Char.fromNat 8238), (Char.fromNat 8240, Char.fromNat 8286), (Char.fromNat 8288, Char.fromNat 12287), (Char.fromNat 12289, Char.fromNat 1114111)]
+
+docpLetterQuery : Parse.CharQuery
+docpLetterQuery = Parse.CharQuery.Ranges [(Char.fromNat 65, Char.fromNat 90), (Char.fromNat 97, Char.fromNat 122), (Char.fromNat 128, Char.fromNat 1114111)]
+
+docpDigitQuery : Parse.CharQuery
+docpDigitQuery = Parse.CharQuery.Ranges [(Char.fromNat 48, Char.fromNat 57)]
+
+docpBacktickQuery : Parse.CharQuery
+docpBacktickQuery = Parse.CharQuery.OneOf "`"
+
+docpHashQuery : Parse.CharQuery
+docpHashQuery = Parse.CharQuery.OneOf "#"
+
+docpSkipPattern : Parse.CharQuery ->{Parse DocErr} ()
+docpSkipPattern query =
+  text = Parse.takeWhile query
   ()
 
+docpSkipSpacesAll : DocCtx ->{Parse DocErr} ()
+docpSkipSpacesAll _ctx = docpSkipPattern docpSpaceQuery
+
 docpSkipNonNewlineSpaces : DocCtx ->{Parse DocErr} ()
-docpSkipNonNewlineSpaces ctx =
-  skipped = docpSkipWhileChars ctx (c -> docpIsSpaceChar c && docpNot (c == ?\n) && docpNot (c == ?\r))
-  ()
+docpSkipNonNewlineSpaces _ctx = docpSkipPattern docpNonNewlineSpaceQuery
 
 -- Whitespace runs used between leaves: sp (at most one newline,
 -- unless the body ends) and whitespaceWithoutParagraphBreak (used
@@ -1060,23 +1093,23 @@ docpSkipNonNewlineSpaces ctx =
 docpSp : DocCtx ->{Parse DocErr} ()
 docpSp ctx =
   off0 = Parse.offset
-  run = docpTakeWhileChars ctx docpIsSpaceChar
-  match run with
-    [] -> docpFailAt off0 "expected whitespace"
-    _ ->
+  run = Parse.takeWhile docpSpaceQuery
+  if run == ""
+    then docpFailAt off0 "expected whitespace"
+    else
       off = Parse.offset
       if off >= docpCtxLen ctx
         then ()
         else
-          if docpCountNewlines run >= 2
+          if docpCountNewlines (Text.toCharList run) >= 2
             then docpFailAt off0 "blank line"
             else ()
 
 docpSkipWSNoParaBreak : DocCtx ->{Parse DocErr} ()
 docpSkipWSNoParaBreak ctx =
-  first = docpSkipWhileChars ctx (c -> docpIsSpaceChar c && docpNot (c == ?\n) && docpNot (c == ?\r))
+  first = docpSkipPattern docpNonNewlineSpaceQuery
   newlineDone = docpSkipOneNewline ctx
-  second = docpSkipWhileChars ctx (c -> docpIsSpaceChar c && docpNot (c == ?\n) && docpNot (c == ?\r))
+  second = docpSkipPattern docpNonNewlineSpaceQuery
   ()
 
 docpSkipOneNewline : DocCtx ->{Parse DocErr} Boolean
@@ -1157,7 +1190,10 @@ docpAllHash chars =
 docpWordLeaf : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
 docpWordLeaf ctx stops =
   start = Parse.offset
-  chars = docpWordCharsGo ctx stops []
+  chars =
+    match stops with
+      [] -> Text.toCharList (Parse.takeWhile docpNonSpaceQuery)
+      _ -> docpWordCharsGo ctx stops []
   match chars with
     [] -> docpFailAt start "expected word"
     _ ->
@@ -1213,7 +1249,7 @@ docpNameTokenRestEnd ctx isType start =
 
 docpNameTokenRestFrom : DocCtx -> Boolean -> Nat ->{Parse DocErr} (Boolean, Nat, Nat)
 docpNameTokenRestFrom ctx isType start =
-  match docpTakeWhileChars ctx docpIsNameChar with
+  match Text.toCharList (Parse.takeWhile docpNameQuery) with
     [] -> docpFailAt start "expected name"
     _ -> docpNameTokenRestEnd ctx isType start
 
@@ -1377,10 +1413,10 @@ docpExample : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
 docpExample ctx _stops =
   start = Parse.offset
   Parse.text! "`"
-  ticks = docpTakeWhileChars ctx (c -> c == ?`)
+  ticks = Parse.takeWhile docpBacktickQuery
   match ticks with
-    [] -> docpFailAt start "not an example"
-    _ -> docpExampleRest ctx start (docpLen ticks Nat.+ 1)
+    "" -> docpFailAt start "not an example"
+    _ -> docpExampleRest ctx start (docpTextLen ticks Nat.+ 1)
 
 -- Emphasis: **bold**, __italic__, ~~strikethrough~~. The opening
 -- run length fixes the closing delimiter; the next character after
@@ -1420,10 +1456,10 @@ docpEmphasisRest ctx stops runText wrap start =
 docpEmphasis : DocCtx -> [Text] -> Char -> (meta.Term meta.TermF -> meta.Term meta.TermF) ->{Parse DocErr} (meta.Term meta.TermF)
 docpEmphasis ctx stops delimChar wrap =
   start = Parse.offset
-  runChars = docpTakeWhileChars ctx (c -> c == delimChar)
-  match runChars with
-    [] -> docpFailAt start "not emphasis"
-    _ -> docpEmphasisRest ctx stops (Text.fromCharList runChars) wrap start
+  runText = Parse.takeWhile (Parse.CharQuery.OneOf (Text.fromCharList [delimChar]))
+  match runText with
+    "" -> docpFailAt start "not emphasis"
+    _ -> docpEmphasisRest ctx stops runText wrap start
 
 -- Inline code `...` and verbatim ''...'': a single backtick not
 -- followed by a backtick, or a run of two or more apostrophes.
@@ -1441,8 +1477,8 @@ docpSingleTick ctx =
 docpQuoteRun : DocCtx ->{Parse DocErr} Text
 docpQuoteRun ctx =
   Parse.text! "''"
-  more = docpTakeWhileChars ctx (c -> c == ?')
-  "''" ++ Text.fromCharList more
+  more = Parse.takeWhile (Parse.CharQuery.OneOf "'")
+  "''" ++ more
 
 docpVerbatimDelim : DocCtx ->{Parse DocErr} (Optional Text)
 docpVerbatimDelim ctx =
@@ -1699,11 +1735,34 @@ docpKeyedInline : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
 docpKeyedInline ctx _stops =
   start = Parse.offset
   Parse.text! "@"
-  letters = docpTakeWhileChars ctx docpIsLetterChar
-  docpKeyedRest ctx start (Text.fromCharList letters)
+  letters = Parse.takeWhile docpLetterQuery
+  docpKeyedRest ctx start letters
 
 -- Leaf dispatch, in the built-in parser's order. Each alternative
 -- is attempted atomically; the word leaf is the final fallback.
+-- Fast path (phase 4): a leaf whose first character cannot start
+-- any special form goes straight to the word leaf, skipping the
+-- attempt chain; special first characters take the full chain
+-- unchanged. This matters in the sandbox, where the attempt
+-- chain per word is the parse hot loop on prose-heavy documents.
+docpIsSpecialStart : Char -> Boolean
+docpIsSpecialStart c =
+  c == ?{ || c == ?[ || c == ?` || c == ?* || c == ?_ || c == ?~ || c == Char.fromNat 39 || c == ?@
+
+docpLeaf : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
+docpLeaf ctx stops =
+  match docpPeekChar ctx with
+    Some c ->
+      if docpIsSpecialStart c
+        then docpLeafChain ctx stops
+        else docpWordLeaf ctx stops
+    None -> docpLeafChain ctx stops
+
+docpLeafChain : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
+docpLeafChain ctx stops =
+  match docpAttempt (do docpLink ctx stops) with
+    Some x -> x
+    None -> docpLeafNamedLink ctx stops
 
 docpLeafWords : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
 docpLeafWords ctx stops = docpWordLeaf ctx stops
@@ -1756,12 +1815,6 @@ docpLeafNamedLink ctx stops =
     Some x -> x
     None -> docpLeafExample ctx stops
 
-docpLeaf : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
-docpLeaf ctx stops =
-  match docpAttempt (do docpLink ctx stops) with
-    Some x -> x
-    None -> docpLeafNamedLink ctx stops
-
 -- Block forms: fences. A bare fence is an @eval block splice, an
 -- @typecheck fence is an example block, and a labelled fence is a
 -- code block (pass-through: latex becomes the EmbedInline/
@@ -1771,8 +1824,8 @@ docpLeaf ctx stops =
 docpFenceText : DocCtx ->{Parse DocErr} Text
 docpFenceText ctx =
   Parse.text! "```"
-  more = docpTakeWhileChars ctx (c -> c == ?`)
-  "```" ++ Text.fromCharList more
+  more = Parse.takeWhile docpBacktickQuery
+  "```" ++ more
 
 docpRestOfLineBlank : DocCtx ->{Parse DocErr} Boolean
 docpRestOfLineBlank ctx =
@@ -1869,12 +1922,12 @@ docpCodeBlockConsume ctx fenceCol label fenceText contentStart contentEnd =
 docpCodeBlockLabel : DocCtx -> Nat -> Text ->{Parse DocErr} (meta.Term meta.TermF)
 docpCodeBlockLabel ctx fenceCol fenceText =
   docpSkipNonNewlineSpaces ctx
-  labelChars = docpTakeWhileChars ctx (c -> docpNot (docpIsSpaceChar c))
-  match labelChars with
-    [] -> docpFailAt 0 "not a code fence"
+  labelText = Parse.takeWhile docpNonSpaceQuery
+  match labelText with
+    "" -> docpFailAt 0 "not a code fence"
     _ ->
       docpSkipNonNewlineSpaces ctx
-      docpCodeBlockEol ctx fenceCol (Text.fromCharList labelChars) fenceText
+      docpCodeBlockEol ctx fenceCol labelText fenceText
 
 docpCodeBlockAfterEol : DocCtx -> Nat -> Text -> Text ->{Parse DocErr} (meta.Term meta.TermF)
 docpCodeBlockAfterEol ctx fenceCol label fenceText =
@@ -1968,9 +2021,8 @@ docpNumberedStartRest ctx col digits =
 
 docpNumberedStartDigits : DocCtx -> Nat -> Nat ->{Parse DocErr} (Nat, Nat)
 docpNumberedStartDigits ctx parentCol off =
-  match docpAttempt (do docpTakeWhileChars ctx docpIsDigitChar) with
-    Some digits -> docpNumberedStartRest ctx (docpColumnAt ctx off) digits
-    None -> docpFailAt off "not a numbered item"
+  digits = Text.toCharList (Parse.takeWhile docpDigitQuery)
+  docpNumberedStartRest ctx (docpColumnAt ctx off) digits
 
 docpNumberedStartCol : DocCtx -> Nat ->{Parse DocErr} (Nat, Nat)
 docpNumberedStartCol ctx parentCol =
@@ -2160,7 +2212,7 @@ docpSectionHashes ctx sections start hashes =
 docpSection : DocCtx -> [Nat] -> Nat ->{Parse DocErr} (meta.Term meta.TermF)
 docpSection ctx sections _listCol =
   start = Parse.offset
-  hashes = docpTakeWhileChars ctx (c -> c == ?#)
+  hashes = Text.toCharList (Parse.takeWhile docpHashQuery)
   docpSectionHashes ctx sections start hashes
 
 docpParaTop : DocCtx ->{Parse DocErr} (meta.Term meta.TermF)
@@ -2281,12 +2333,1023 @@ docpExpand body =
     builtin.Either.Right proto -> proto
     builtin.Either.Left err -> docpRaiseForError (docpCtxLen ctx) err
 
+-- Format half of the provider (phase 4): reconstruct the
+-- markdown surface from a Doc2-shaped meta.Term expansion.
+-- Embedded client terms are rendered exclusively with the
+-- builtin @literal.unparse@ primop (decision D9), which prints
+-- them with TermPrinter under an empty PPE: builtin references
+-- by name, derived references as hash text (the hosting command
+-- demangles those at view time). Any shape this formatter does
+-- not recognise declines the whole document (Pretty.empty), so
+-- no marker is earned and nothing prints half-formatted.
+--
+-- Head identification: @syntax.doc*@ builder applications are
+-- recognised by comparing the head reference's hash text with
+-- the embedded canonical hashes below, and Doc2 constructor
+-- applications by comparing the constructor reference with the
+-- Doc2 type reference (sampled from a quoted application) and
+-- the constructor index in IOSource declaration order. This
+-- mirrors the name-based matching the Haskell facsimile used,
+-- without needing a pretty-print environment in the sandbox.
+
+docpHashChar : Char
+docpHashChar = Char.fromNat 35
+
+docpBacktickChar : Char
+docpBacktickChar = Char.fromNat 96
+
+docpSingleQuoteChar : Char
+docpSingleQuoteChar = Char.fromNat 39
+
+docpTextLen : Text -> Nat
+docpTextLen t = docpLen (Text.toCharList t)
+
+docpSpaces : Nat -> Text
+docpSpaces n = Text.fromCharList (docpRepeatChar n ?\s)
+
+docpElemChar : Char -> [Char] -> Boolean
+docpElemChar c chars =
+  match chars with
+    [] -> false
+    h +: rest -> if c == h then true else docpElemChar c rest
+
+docpContainsChar : Char -> Text -> Boolean
+docpContainsChar c t = docpElemChar c (Text.toCharList t)
+
+docpMaxNat : Nat -> Nat -> Nat
+docpMaxNat a b = if a >= b then a else b
+
+docpMaxRunGo : [Nat] -> Nat -> Nat
+docpMaxRunGo runs acc =
+  match runs with
+    [] -> acc
+    n +: rest -> docpMaxRunGo rest (docpMaxNat acc n)
+
+docpRunsGo : Char -> [Char] -> Nat -> [Nat] -> [Nat]
+docpRunsGo c chars cur acc =
+  match chars with
+    [] -> if cur == 0 then acc else cur +: acc
+    h +: rest ->
+      if c == h
+        then docpRunsGo c rest (cur Nat.+ 1) acc
+        else docpRunsGo c rest 0 (if cur == 0 then acc else cur +: acc)
+
+-- Mirrors TermPrinter.longestRun: 2 when there is no run of 2+
+-- copies of c, else one more than the longest such run. One
+-- more than a run is a delimiter that cannot collide with the
+-- content.
+docpLongestRun : Char -> Text -> Nat
+docpLongestRun c t =
+  runs = docpRunsGo c (Text.toCharList t) 0 []
+  longest = docpMaxRunGo runs 0
+  if longest >= 2 then longest Nat.+ 1 else 2
+
+docpOneMoreChar : Char -> Text -> Text
+docpOneMoreChar c t =
+  Text.fromCharList (docpRepeatChar (docpLongestRun c t) c)
+
+docpMakeFence : Text -> Text
+docpMakeFence t =
+  Text.fromCharList
+    (docpRepeatChar (docpMaxNat 3 (docpLongestRun docpBacktickChar t)) docpBacktickChar)
+
+-- Insert a prefix after every newline (Pretty.indentAfterNewline
+-- on plain text), and the same with an initial prefix
+-- (Pretty.indent / indentN). Blank lines therefore carry the
+-- prefix, exactly as the Haskell facsimile rendered them.
+docpIndentAfterGo : [Char] -> [Char] -> [Char]
+docpIndentAfterGo prefix chars =
+  match chars with
+    [] -> []
+    c +: rest ->
+      if c == ?\n
+        then ?\n +: docpAppend prefix (docpIndentAfterGo prefix rest)
+        else c +: docpIndentAfterGo prefix rest
+
+docpIndentAfterText : Text -> Text -> Text
+docpIndentAfterText prefix t =
+  prefixChars = Text.toCharList prefix
+  Text.fromCharList (docpIndentAfterGo prefixChars (Text.toCharList t))
+
+docpIndentText : Nat -> Text -> Text
+docpIndentText n t =
+  prefixChars = docpRepeatChar n ?\s
+  Text.fromCharList (docpAppend prefixChars (docpIndentAfterGo prefixChars (Text.toCharList t)))
+
+docpStripAnnTm : meta.Term meta.TermF -> meta.Term meta.TermF
+docpStripAnnTm tm =
+  match tm with
+    meta.Term.Term _ (meta.ABT.Tm (meta.TermF.Ann inner _ty)) -> docpStripAnnTm inner
+    -- Nested marked expansions (a doc literal inside a
+    -- transclusion) carry literal.mark wrappers in stored
+    -- terms; format through to the expansion itself.
+    meta.Term.Term _ (meta.ABT.Tm (meta.TermF.App (meta.Term.Term _ (meta.ABT.Tm (meta.TermF.App (meta.Term.Term _ (meta.ABT.Tm (meta.TermF.Ref r))) expansion))) _handler)) ->
+      if docpRefEq r (meta.Reference.ReferenceBuiltin "literal.mark")
+        then docpStripAnnTm expansion
+        else tm
+    _ -> tm
+
+docpSpineRest : meta.Term meta.TermF -> [meta.Term meta.TermF] -> (meta.Term meta.TermF, [meta.Term meta.TermF])
+docpSpineRest tm acc =
+  match docpStripAnnTm tm with
+    meta.Term.Term _ (meta.ABT.Tm (meta.TermF.App f x)) -> docpSpineRest f (x +: acc)
+    _ -> (tm, acc)
+
+docpSpine : meta.Term meta.TermF -> (meta.Term meta.TermF, [meta.Term meta.TermF])
+docpSpine tm = docpSpineRest tm []
+
+docpTextOf : meta.Term meta.TermF -> Optional Text
+docpTextOf tm =
+  match docpStripAnnTm tm with
+    meta.Term.Term _ (meta.ABT.Tm (meta.TermF.Lit (meta.Literal.LitText t))) -> Some t
+    _ -> None
+
+docpNatOf : meta.Term meta.TermF -> Optional Nat
+docpNatOf tm =
+  match docpStripAnnTm tm with
+    meta.Term.Term _ (meta.ABT.Tm (meta.TermF.Lit (meta.Literal.LitNat n))) -> Some n
+    _ -> None
+
+docpListElemsOf : meta.Term meta.TermF -> Optional [meta.Term meta.TermF]
+docpListElemsOf tm =
+  match docpStripAnnTm tm with
+    meta.Term.Term _ (meta.ABT.Tm (meta.TermF.List xs)) -> Some xs
+    _ -> None
+
+docpUnparse : meta.Term meta.TermF -> Optional Text
+docpUnparse tm =
+  s = literal.unparse (docpStripAnnTm tm)
+  if s == "" then None else Some s
+
+docpDelayBody : meta.Term meta.TermF -> meta.Term meta.TermF
+docpDelayBody tm =
+  match docpStripAnnTm tm with
+    meta.Term.Term _ (meta.ABT.Tm (meta.TermF.Lam (meta.Term.Term _ (meta.ABT.Abs _name body)))) -> body
+    _ -> tm
+
+docpPeelLams : Nat -> meta.Term meta.TermF -> meta.Term meta.TermF
+docpPeelLams count tm =
+  match count with
+    0 -> tm
+    _ ->
+      match docpStripAnnTm tm with
+        meta.Term.Term _ (meta.ABT.Tm (meta.TermF.Lam (meta.Term.Term _ (meta.ABT.Abs _name body)))) ->
+          docpPeelLams (Nat.drop count 1) body
+        _ -> tm
+
+docpRefEq : meta.Reference -> meta.Reference -> Boolean
+docpRefEq a b =
+  match a with
+    meta.Reference.ReferenceBuiltin n1 ->
+      match b with
+        meta.Reference.ReferenceBuiltin n2 -> n1 == n2
+        _ -> false
+    meta.Reference.ReferenceDerived h1 i1 ->
+      match b with
+        meta.Reference.ReferenceDerived h2 i2 ->
+          builtin.Meta.hashText h1 == builtin.Meta.hashText h2 && i1 == i2
+        _ -> false
+
+docpHeadOf : meta.Term meta.TermF -> meta.Term meta.TermF
+docpHeadOf tm =
+  match docpSpine tm with
+    (head, _args) -> head
+
+docpHeadRef : meta.Term meta.TermF -> Optional meta.Reference
+docpHeadRef tm =
+  match docpStripAnnTm (docpHeadOf tm) with
+    meta.Term.Term _ (meta.ABT.Tm (meta.TermF.Ref r)) -> Some r
+    _ -> None
+
+docpHeadCtor : meta.Term meta.TermF -> Optional (meta.Reference, Nat)
+docpHeadCtor tm =
+  match docpStripAnnTm (docpHeadOf tm) with
+    meta.Term.Term _ (meta.ABT.Tm (meta.TermF.Constructor cr)) ->
+      match cr with
+        meta.ConstructorReference.ConstructorReference r cid -> Some (r, cid)
+    _ -> None
+
+docpIsBuilder : meta.Term meta.TermF -> Text -> Boolean
+docpIsBuilder tm expectedHash =
+  match docpHeadRef tm with
+    Some (meta.Reference.ReferenceDerived h _ix) -> builtin.Meta.hashText h == expectedHash
+    _ -> false
+
+docpIsCtorOf : meta.Term meta.TermF -> meta.Term meta.TermF -> Boolean
+docpIsCtorOf tm sample =
+  match (docpHeadCtor tm, docpHeadCtor sample) with
+    (Some (r1, c1), Some (r2, c2)) -> docpRefEq r1 r2 && c1 == c2
+    _ -> false
+
+-- Canonical hash texts of the builtin syntax.doc* terms
+-- (obtained with Meta.linkRef + Meta.hashText in a mergeio
+-- codebase, where Meta.linkRef returns the canonical
+-- codebase reference). Builder applications in stored
+-- expansions carry these references; matching by hash is
+-- namespace-independent for the identical definitions, and
+-- declines (rather than misprinting) if a codebase's
+-- syntax.doc* definitions ever diverge from the builtin
+-- ones. Meta.linkRef cannot be used for this in the
+-- sandbox: constants built from it carry intermediate
+-- (rehased) references before backmapping.
+docpHashDocJoin : Text
+docpHashDocJoin = "#piohhscvm6lgpk6vfg91u2ndmlfv81nnkspihom77ucr4dev6s22rk2n9hp38nifh5p8vt7jfvep85vudpvlg2tt99e9s2qfjv5oau8"
+
+docpHashDocUntitledSection : Text
+docpHashDocUntitledSection = "#0nptdh40ngakd2rh92bl573a7vbdjcj2kc8rai39v8bb9dfpbj90i7nob381usjsott41c3cpo2m2q095fm0k0r68e8mrda135qa1k0"
+
+docpHashDocColumn : Text
+docpHashDocColumn = "#1of955s8tqa74vu0ve863p8dn2mncc2anmms54aj084pkbdcpml6ckvs0qb4defi0df3b1e8inp29p60ac93hf2u7to0je4op9fum40"
+
+docpHashDocGroup : Text
+docpHashDocGroup = "#99qvifgs3u7nof50jbp5lhrf8cab0qiujr1tque2b7hfj56r39o8ot2fafhafuphoraddl1j142k994e22g5v2rhq98flc0954t5918"
+
+docpHashDocWord : Text
+docpHashDocWord = "#c14vgd4g1tkumf4jjd9vcoos1olb3f4gbc3hketf5l8h3i0efk8igbinh6gn018tr5075uo5nv1elva6tki6ofo3pdafidrkv9m0ot0"
+
+docpHashDocBold : Text
+docpHashDocBold = "#cg64hg7dag89u80104kit2p40rhmo1k6h1j8obfhjolpogs705bt6hc92ct6rfj8h74m3ioug14u9pm1s7qqpmjda2srjojhi01nvf0"
+
+docpHashDocItalic : Text
+docpHashDocItalic = "#gsratvk7mo273bqhivdv06f9rog2cj48u7ci0jp6ubt5oidf8cq0rjilimkas5801inbbsjcedh61jl40i3en1qu6r9vfe684ad6r08"
+
+docpHashDocStrikethrough : Text
+docpHashDocStrikethrough = "#nurq288b5rfp1f5keccleh51ojgcpd2rp7cane6ftquf7gidtamffb8tr1r5h6luk1nsrqomn1k4as4kcpaskjjv35rnvoous457sag"
+
+docpHashDocParagraph : Text
+docpHashDocParagraph = "#fs8mho20fqj31ch5kpn8flm4geomotov7fb5ct8mtnh52ladorgp22vder3jgt1mr0u710e6s9gn4u36c9sp19vitvq1r0adtm3t1c0"
+
+docpHashDocEmbedTermLink : Text
+docpHashDocEmbedTermLink = "#pjtf55viib2vgc4hp60e2bui7r8iij7kan0u6uq6d60d6d6ccpq81f9ngcrou2lob9maqsvcqsa85ev4171iml9elg5hbfaopijo6lo"
+
+docpHashDocEmbedTypeLink : Text
+docpHashDocEmbedTypeLink = "#7t98ois54isfkh31uefvdg4bg302s5q3sun4hfh0mqnosk4ded353jp0p2ij6b22vnvlcbipcv2jb91suh6qc33i7uqlfuto9f0r4n8"
+
+docpHashDocSource : Text
+docpHashDocSource = "#47agivvofl1jegbqpdg0eeed72mdj29d623e4kdei0l10mhgckif7q2pd968ggribregcknra9u43mhehr1q86n0t4vbe4eestnu9l8"
+
+docpHashDocFoldedSource : Text
+docpHashDocFoldedSource = "#pomj7lft70jnnuk5job0pstih2mosva1oee4tediqbkhnm54tjqnfe6qs1mqt8os1ehg9ksgenb6veub2ngdpb1qat400vn0bj3fju0"
+
+docpHashDocSignature : Text
+docpHashDocSignature = "#n0idf1bdrq5vgpk4pj9db5demk1es4jsnpodfoajftehvqjelsi0h5j2domdllq2peltdek4ptaqfpl4o8l6jpmqhcom9vq107ivdu0"
+
+docpHashDocSignatureInline : Text
+docpHashDocSignatureInline = "#git1povkck9jrptdmmpqrv1g17ptbq9hr17l52l8477ijk4cia24tr7cj36v1o22mvtk00qoo5jt4bs4e79sl3eh6is8ubh8aoc1pu0"
+
+docpHashDocSourceElement : Text
+docpHashDocSourceElement = "#n6uk5tc4d8ipbga8boelh51ro24paveca9fijm1nkn3tlfddqludmlppb2ps8807v2kuou1a262sa59764mdhug2va69q4sls5jli10"
+
+docpHashDocEmbedAnnotation : Text
+docpHashDocEmbedAnnotation = "#ukv56cjchfao07qb08l7iimd2mmv09s5glmtljo5b71leaijtja04obd0u1hsr38itjnv85f7jvd37nr654bl4lfn4msr1one0hi4s0"
+
+docpHashDocEmbedSignatureLink : Text
+docpHashDocEmbedSignatureLink = "#3r6c432d46j544g26chbfgfqrr79k7disfn41igdpe0thjar30lrjhqsuhipsr9rvg8jk6rpmnalc5iu8j842sq3svu1bo4c02og7to"
+
+docpHashDocCode : Text
+docpHashDocCode = "#7jij106qpusbsbpqhmtgrk59qo8ss9e77rtrc1h9hbpnbab8sq717fe6hppmhhds9smqbv3k2q0irjgoe4mogatlp9e4k25kopt6rgo"
+
+docpHashDocCodeBlock : Text
+docpHashDocCodeBlock = "#3paq4qqrk028tati33723c4aqi7ebgnjln12avbnf7eu8h8sflg0frlehb4lni4ru0pcfg9ftsurq3pb2q11cfebeki51vom697l7h0"
+
+docpHashDocVerbatim : Text
+docpHashDocVerbatim = "#krjm78blt08v52c52l4ubsnfidcrs0h6010j2v2h9ud38mgm6jj4vuqn4okp4g75039o7u78sbg6ghforucbfdf94f8am9kvt6875jo"
+
+docpHashDocEval : Text
+docpHashDocEval = "#ngon71rp4i6a3qd36pu015kk7d7il2i1491upfgernpm635hkjhcrm84oumfe6tvn193nb1lsrkulvvnmq5os0evm6sndlarquhe3i0"
+
+docpHashDocEvalInline : Text
+docpHashDocEvalInline = "#hsmpfd41n9m02atorpvnj2gf7lcf04o51nrc8kohfddgq4vo18unk2c1ci8pfsam9f4i02babsu7urhvcek8fbfrilcusrgnaifp278"
+
+docpHashDocExample : Text
+docpHashDocExample = "#73m68mnahgud6dl9red3rcmd49qn80d0ptr2m1h163e1jr1fitibr2hf84o62cqs7dsqiuea578ge7en7kk290k6778lgo39btl5468"
+
+docpHashDocExampleBlock : Text
+docpHashDocExampleBlock = "#62nif2cvq90cnds9eo95hdn6uvgqo6np4eku52ar4pnb18sfdetl9oo6cu99hbksfa0b4krlcvse5gr5uv5k5b0ukuovt75krhlp418"
+
+docpHashDocLink : Text
+docpHashDocLink = "#hjdqcolihf4obmnfoakl2t5hs1e39hpmpo9ijvc37fqgejog1ii7fpd4q2fe2rkm62tf81unmqlbud8uh63vaa9feaekg5a7uo3nq00"
+
+docpHashDocTransclude : Text
+docpHashDocTransclude = "#r0hdacbk2orcb2ate3uhd7ht05hmfa8643slm3u63nb3jaaim533up04lgt0pq97is43v2spkqble7mtu8f63hgcc0k2tb2jhpr2b68"
+
+docpHashDocNamedLink : Text
+docpHashDocNamedLink = "#iv6urr76b0ohvr22qa6d05e7e01cd0re77g8c98cm0bqo0im345fotsevqnhk1igtutkrrqm562gtltofvku5mh0i87ru8tdf0i53bo"
+
+docpHashDocBulletedList : Text
+docpHashDocBulletedList = "#3qd5kt9gjiggrb871al82n11jccedl3kb5p8ffemr703frn38tqajkett30fg7hef5orh7vl0obp3lap9qq2po3ufcnu4k3bik81rlg"
+
+docpHashDocNumberedList : Text
+docpHashDocNumberedList = "#b5dvn0bqj3rc1rkmlep5f6cd6n3vp247hqku8lqndena5ocgcoae18iuq3985finagr919re4fvji011ved0g21i6o0je2jn8f7k1p0"
+
+docpHashDocSection : Text
+docpHashDocSection = "#6dvkai3hc122e2h2h8c3jnijink5m20e27i640qvnt6smefpp2vna1rq4gbmulhb46tdabmkb5hsjeiuo4adtsutg4iu1vfmqhlueso"
+
+docpBuilderKindByHash : Text -> Optional Text
+docpBuilderKindByHash hash =
+  if hash == docpHashDocWord then Some "Word"
+  else if hash == docpHashDocParagraph then Some "Paragraph"
+  else if hash == docpHashDocUntitledSection then Some "UntitledSection"
+  else if hash == docpHashDocSection then Some "Section"
+  else if hash == docpHashDocJoin then Some "Join"
+  else if hash == docpHashDocColumn then Some "Column"
+  else if hash == docpHashDocGroup then Some "Group"
+  else if hash == docpHashDocBulletedList then Some "BulletedList"
+  else if hash == docpHashDocNumberedList then Some "NumberedList"
+  else if hash == docpHashDocCode then Some "Code"
+  else if hash == docpHashDocBold then Some "Bold"
+  else if hash == docpHashDocItalic then Some "Italic"
+  else if hash == docpHashDocStrikethrough then Some "Strikethrough"
+  else if hash == docpHashDocNamedLink then Some "NamedLink"
+  else if hash == docpHashDocLink then Some "Link"
+  else if hash == docpHashDocTransclude then Some "Transclude"
+  else if hash == docpHashDocCodeBlock then Some "CodeBlock"
+  else if hash == docpHashDocVerbatim then Some "Verbatim"
+  else if hash == docpHashDocEval then Some "Eval"
+  else if hash == docpHashDocEvalInline then Some "EvalInline"
+  else if hash == docpHashDocExample then Some "Example"
+  else if hash == docpHashDocExampleBlock then Some "ExampleBlock"
+  else if hash == docpHashDocSource then Some "Source"
+  else if hash == docpHashDocFoldedSource then Some "FoldedSource"
+  else if hash == docpHashDocSignature then Some "Signature"
+  else if hash == docpHashDocSignatureInline then Some "SignatureInline"
+  else if hash == docpHashDocEmbedTermLink then Some "EmbedTermLink"
+  else if hash == docpHashDocEmbedTypeLink then Some "EmbedTypeLink"
+  else if hash == docpHashDocSourceElement then Some "SourceElement"
+  else if hash == docpHashDocEmbedAnnotation then Some "EmbedAnnotation"
+  else if hash == docpHashDocEmbedSignatureLink then Some "EmbedSignatureLink"
+  else None
+
+docpSampleWord : meta.Term meta.TermF
+docpSampleWord = $unison{{ Doc2.Word "" }}
+
+docpDoc2Ref : meta.Reference
+docpDoc2Ref =
+  match docpHeadCtor docpSampleWord with
+    Some (r, _cid) -> r
+    None -> meta.Reference.ReferenceBuiltin "Doc2"
+
+-- Doc2 constructor shapes, recognised by comparing the head
+-- constructor reference with a quoted sample application of
+-- each constructor (constructor indexes in terms follow the
+-- hashing order, not declaration order, so they are not
+-- hardcoded here).
+
+docpSampleCode : meta.Term meta.TermF
+docpSampleCode = $unison{{ Doc2.Code (Doc2.Word "") }}
+
+docpSampleCodeBlock : meta.Term meta.TermF
+docpSampleCodeBlock = $unison{{ Doc2.CodeBlock "" (Doc2.Word "") }}
+
+docpSampleBold : meta.Term meta.TermF
+docpSampleBold = $unison{{ Doc2.Bold (Doc2.Word "") }}
+
+docpSampleItalic : meta.Term meta.TermF
+docpSampleItalic = $unison{{ Doc2.Italic (Doc2.Word "") }}
+
+docpSampleStrikethrough : meta.Term meta.TermF
+docpSampleStrikethrough = $unison{{ Doc2.Strikethrough (Doc2.Word "") }}
+
+docpSampleParagraph : meta.Term meta.TermF
+docpSampleParagraph = $unison{{ Doc2.Paragraph [] }}
+
+docpSampleBulletedList : meta.Term meta.TermF
+docpSampleBulletedList = $unison{{ Doc2.BulletedList [] }}
+
+docpSampleNumberedList : meta.Term meta.TermF
+docpSampleNumberedList = $unison{{ Doc2.NumberedList 1 [] }}
+
+docpSampleSection : meta.Term meta.TermF
+docpSampleSection = $unison{{ Doc2.Section (Doc2.Word "") [] }}
+
+docpSampleNamedLink : meta.Term meta.TermF
+docpSampleNamedLink = $unison{{ Doc2.NamedLink (Doc2.Word "") (Doc2.Word "") }}
+
+docpSampleSpecial : meta.Term meta.TermF
+docpSampleSpecial =
+  $unison{{ Doc2.Special (Doc2.SpecialForm.EmbedInline (Any.Any (Doc2.LaTeXInline.LaTeXInline ""))) }}
+
+docpSampleJoin : meta.Term meta.TermF
+docpSampleJoin = $unison{{ Doc2.Join [] }}
+
+docpSampleUntitledSection : meta.Term meta.TermF
+docpSampleUntitledSection = $unison{{ Doc2.UntitledSection [] }}
+
+docpSampleColumn : meta.Term meta.TermF
+docpSampleColumn = $unison{{ Doc2.Column [] }}
+
+docpSampleGroup : meta.Term meta.TermF
+docpSampleGroup = $unison{{ Doc2.Group (Doc2.Word "") }}
+
+docpDoc2CtorKindOf : meta.Term meta.TermF -> Optional Text
+docpDoc2CtorKindOf tm =
+  if docpIsCtorOf tm docpSampleWord then Some "Word"
+  else if docpIsCtorOf tm docpSampleCode then Some "Code"
+  else if docpIsCtorOf tm docpSampleCodeBlock then Some "CodeBlock"
+  else if docpIsCtorOf tm docpSampleBold then Some "Bold"
+  else if docpIsCtorOf tm docpSampleItalic then Some "Italic"
+  else if docpIsCtorOf tm docpSampleStrikethrough then Some "Strikethrough"
+  else if docpIsCtorOf tm docpSampleParagraph then Some "Paragraph"
+  else if docpIsCtorOf tm docpSampleBulletedList then Some "BulletedList"
+  else if docpIsCtorOf tm docpSampleNumberedList then Some "NumberedList"
+  else if docpIsCtorOf tm docpSampleSection then Some "Section"
+  else if docpIsCtorOf tm docpSampleNamedLink then Some "NamedLink"
+  else if docpIsCtorOf tm docpSampleSpecial then Some "Special"
+  else if docpIsCtorOf tm docpSampleJoin then Some "Join"
+  else if docpIsCtorOf tm docpSampleUntitledSection then Some "UntitledSection"
+  else if docpIsCtorOf tm docpSampleColumn then Some "Column"
+  else if docpIsCtorOf tm docpSampleGroup then Some "Group"
+  else None
+
+docpKindOf : meta.Term meta.TermF -> Optional Text
+docpKindOf tm =
+  match docpHeadRef tm with
+    Some (meta.Reference.ReferenceDerived h _ix) -> docpBuilderKindByHash (builtin.Meta.hashText h)
+    Some _ -> None
+    None ->
+      match docpHeadCtor tm with
+        Some (r, _cid) ->
+          if docpRefEq r docpDoc2Ref then docpDoc2CtorKindOf tm else None
+        None -> None
+
+docpFmtElems : (Nat -> meta.Term meta.TermF -> Optional Text) -> Nat -> Text -> [meta.Term meta.TermF] -> Optional Text
+docpFmtElems fmt depth sep elems =
+  match elems with
+    [] -> Some ""
+    elem +: rest ->
+      match fmt depth elem with
+        None -> None
+        Some firstText ->
+          match docpFmtElems fmt depth sep rest with
+            None -> None
+            Some restText ->
+              match rest with
+                [] -> Some firstText
+                _ -> Some (firstText ++ sep ++ restText)
+
+docpFmtListSep : (Nat -> meta.Term meta.TermF -> Optional Text) -> Nat -> Text -> [meta.Term meta.TermF] -> Optional Text
+docpFmtListSep fmt depth sep args =
+  match args with
+    [listTm] ->
+      match docpListElemsOf listTm with
+        None -> None
+        Some elems -> docpFmtElems fmt depth sep elems
+    _ -> None
+
+docpFmtWord : [meta.Term meta.TermF] -> Optional Text
+docpFmtWord args =
+  match args with
+    [arg] -> docpTextOf arg
+    _ -> None
+
+docpFmtGroup : (Nat -> meta.Term meta.TermF -> Optional Text) -> Nat -> [meta.Term meta.TermF] -> Optional Text
+docpFmtGroup fmt depth args =
+  match args with
+    [arg] -> fmt depth arg
+    _ -> None
+
+docpFmtSection : (Nat -> meta.Term meta.TermF -> Optional Text) -> Nat -> [meta.Term meta.TermF] -> Optional Text
+docpFmtSection fmt depth args =
+  match args with
+    [titleTm, listTm] ->
+      match fmt depth titleTm with
+        None -> None
+        Some title ->
+          match docpListElemsOf listTm with
+            None -> None
+            Some elems ->
+              match docpFmtElems fmt (depth Nat.+ 1) "\n\n" elems with
+                None -> None
+                Some body ->
+                  Some (Text.fromCharList (docpRepeatChar depth docpHashChar) ++ " " ++ title ++ "\n\n" ++ docpIndentText (depth Nat.+ 1) body)
+    _ -> None
+
+docpFmtCode : (Nat -> meta.Term meta.TermF -> Optional Text) -> Nat -> [meta.Term meta.TermF] -> Optional Text
+docpFmtCode fmt depth args =
+  match args with
+    [arg] ->
+      match fmt depth arg with
+        None -> None
+        Some inner ->
+          if docpContainsChar docpBacktickChar inner
+            then Some (docpCodeQuoted inner)
+            else Some ("`" ++ inner ++ "`")
+    _ -> None
+
+docpCodeQuoted : Text -> Text
+docpCodeQuoted inner =
+  quotes = docpOneMoreChar docpSingleQuoteChar inner
+  quotes ++ inner ++ quotes
+
+docpEmphText : Char -> Text -> Optional Text
+docpEmphText delim inner =
+  d = docpOneMoreChar delim inner
+  Some (d ++ inner ++ d)
+
+docpFmtEmph : (Nat -> meta.Term meta.TermF -> Optional Text) -> Nat -> [meta.Term meta.TermF] -> Char -> Optional Text
+docpFmtEmph fmt depth args delim =
+  match args with
+    [arg] ->
+      match fmt depth arg with
+        None -> None
+        Some inner -> docpEmphText delim inner
+    _ -> None
+
+docpFmtBulleted : (Nat -> meta.Term meta.TermF -> Optional Text) -> Nat -> [meta.Term meta.TermF] -> Optional Text
+docpFmtBulleted fmt depth args =
+  match args with
+    [listTm] ->
+      match docpListElemsOf listTm with
+        None -> None
+        Some elems -> docpFmtBulletElems fmt depth elems
+    _ -> None
+
+docpFmtBulletElems : (Nat -> meta.Term meta.TermF -> Optional Text) -> Nat -> [meta.Term meta.TermF] -> Optional Text
+docpFmtBulletElems fmt depth elems =
+  match elems with
+    [] -> Some ""
+    elem +: rest ->
+      match fmt depth elem with
+        None -> None
+        Some text ->
+          match docpFmtBulletElems fmt depth rest with
+            None -> None
+            Some restText -> docpBulletFinish text rest restText
+
+docpBulletFinish : Text -> [meta.Term meta.TermF] -> Text -> Optional Text
+docpBulletFinish text rest restText =
+  itemText = "* " ++ docpIndentAfterText "  " text
+  match rest with
+    [] -> Some itemText
+    _ -> Some (itemText ++ "\n" ++ restText)
+
+docpFmtNumbered : (Nat -> meta.Term meta.TermF -> Optional Text) -> Nat -> [meta.Term meta.TermF] -> Optional Text
+docpFmtNumbered fmt depth args =
+  match args with
+    [nTm, listTm] ->
+      match docpNatOf nTm with
+        None -> None
+        Some n ->
+          match docpListElemsOf listTm with
+            None -> None
+            Some elems -> docpNumberedWithWidth fmt depth n elems
+    _ -> None
+
+docpNumberedWithWidth : (Nat -> meta.Term meta.TermF -> Optional Text) -> Nat -> Nat -> [meta.Term meta.TermF] -> Optional Text
+docpNumberedWithWidth fmt depth n elems =
+  width = docpTextLen (Nat.toText (n Nat.+ docpLen elems)) Nat.+ 1
+  docpFmtNumberedElems fmt depth n width elems
+
+docpFmtNumberedElems : (Nat -> meta.Term meta.TermF -> Optional Text) -> Nat -> Nat -> Nat -> [meta.Term meta.TermF] -> Optional Text
+docpFmtNumberedElems fmt depth start width elems =
+  match elems with
+    [] -> Some ""
+    elem +: rest ->
+      match fmt depth elem with
+        None -> None
+        Some text ->
+          match docpFmtNumberedElems fmt depth (start Nat.+ 1) width rest with
+            None -> None
+            Some restText -> docpNumberedFinish start width text rest restText
+
+docpNumberedFinish : Nat -> Nat -> Text -> [meta.Term meta.TermF] -> Text -> Optional Text
+docpNumberedFinish start width text rest restText =
+  marker = Nat.toText start ++ "."
+  diff = Nat.drop width (docpTextLen marker)
+  padCount = diff Nat.+ 1
+  itemText = marker ++ docpSpaces padCount ++ docpIndentAfterText (docpSpaces (width Nat.+ 1)) text
+  match rest with
+    [] -> Some itemText
+    _ -> Some (itemText ++ "\n" ++ restText)
+
+docpCodeBodyText : (Nat -> meta.Term meta.TermF -> Optional Text) -> meta.Term meta.TermF -> Optional Text
+docpCodeBodyText fmt tm =
+  match docpTextOf tm with
+    Some t -> Some t
+    None -> fmt 1 tm
+
+docpFmtCodeBlock : (Nat -> meta.Term meta.TermF -> Optional Text) -> [meta.Term meta.TermF] -> Optional Text
+docpFmtCodeBlock fmt args =
+  match args with
+    [typTm, bodyTm] ->
+      match docpTextOf typTm with
+        None -> None
+        Some typ ->
+          if typ == ""
+            then None
+            else
+              match docpCodeBodyText fmt bodyTm with
+                None -> None
+                Some body -> docpCodeBlockText typ body
+    _ -> None
+
+docpCodeBlockText : Text -> Text -> Optional Text
+docpCodeBlockText typ body =
+  fence = docpMakeFence body
+  Some (fence ++ " " ++ typ ++ "\n" ++ body ++ "\n" ++ fence)
+
+docpFmtVerbatim : (Nat -> meta.Term meta.TermF -> Optional Text) -> Nat -> [meta.Term meta.TermF] -> Optional Text
+docpFmtVerbatim fmt depth args =
+  match args with
+    [arg] ->
+      match fmt depth arg with
+        None -> None
+        Some txt -> Some ("'''\n" ++ txt ++ "\n'''")
+    _ -> None
+
+docpRefText : meta.Reference -> Optional Text
+docpRefText r =
+  match r with
+    meta.Reference.ReferenceBuiltin n -> Some n
+    meta.Reference.ReferenceDerived h _ix -> Some (builtin.Meta.hashText h)
+
+docpTypeLinkText : meta.Term meta.TermF -> Optional Text
+docpTypeLinkText tm =
+  match docpStripAnnTm tm with
+    meta.Term.Term _ (meta.ABT.Tm (meta.TermF.TypeLink r)) -> docpRefText r
+    _ -> None
+
+
+docpTermNameText : meta.Term meta.TermF -> Optional Text
+docpTermNameText tm =
+  match docpStripAnnTm tm with
+    meta.Term.Term _ (meta.ABT.Tm (meta.TermF.Ref r)) -> docpRefText r
+    _ -> docpUnparse tm
+
+docpLinkText : meta.Term meta.TermF -> Optional Text
+docpLinkText tm =
+  if docpIsBuilder tm docpHashDocEmbedTermLink
+    then
+      match docpSpine tm with
+        (_head, [delayTm]) -> docpTermNameText (docpDelayBody delayTm)
+        _ -> None
+    else if docpIsBuilder tm docpHashDocEmbedTypeLink
+      then
+        match docpSpine tm with
+          (_head, [typeTm]) ->
+            match docpTypeLinkText typeTm with
+              None -> None
+              Some n -> Some ("type " ++ n)
+          _ -> None
+      else None
+
+docpFmtLink : [meta.Term meta.TermF] -> Optional Text
+docpFmtLink args =
+  match args with
+    [embed] ->
+      match docpLinkText embed with
+        None -> None
+        Some s -> Some ("{" ++ s ++ "}")
+    _ -> None
+
+docpFmtNamedLink : (Nat -> meta.Term meta.TermF -> Optional Text) -> Nat -> [meta.Term meta.TermF] -> Optional Text
+docpFmtNamedLink fmt depth args =
+  match args with
+    [nameTm, targetTm] ->
+      match fmt depth nameTm with
+        None -> None
+        Some name ->
+          match fmt depth targetTm with
+            None -> None
+            Some target -> Some ("[" ++ name ++ "](" ++ target ++ ")")
+    _ -> None
+
+docpTermOrDocText : (Nat -> meta.Term meta.TermF -> Optional Text) -> meta.Term meta.TermF -> Optional Text
+docpTermOrDocText fmt tm =
+  -- Only block-level doc shapes format as markdown here; other
+  -- doc-shaped terms (an embedded docExample application, a
+  -- constructed Special form) unparse as ordinary terms, which
+  -- is what a transclusion segment reparses as.
+  match docpKindOf tm with
+    Some kind ->
+      if kind == "UntitledSection" || kind == "Section" || kind == "Paragraph"
+        then fmt 1 tm
+        else docpUnparse tm
+    None -> docpUnparse tm
+
+docpFmtTransclude : (Nat -> meta.Term meta.TermF -> Optional Text) -> [meta.Term meta.TermF] -> Optional Text
+docpFmtTransclude fmt args =
+  match args with
+    [arg] ->
+      match docpTermOrDocText fmt arg with
+        None -> None
+        Some s -> Some ("{{" ++ s ++ "}}")
+    _ -> None
+
+docpFmtEvalInline : [meta.Term meta.TermF] -> Optional Text
+docpFmtEvalInline args =
+  match args with
+    [delayTm] ->
+      match docpUnparse (docpDelayBody delayTm) with
+        None -> None
+        Some inner -> Some ("@eval{" ++ inner ++ "}")
+    _ -> None
+
+docpFmtEvalFence : [meta.Term meta.TermF] -> Optional Text
+docpFmtEvalFence args =
+  match args with
+    [delayTm] ->
+      match docpUnparse (docpDelayBody delayTm) with
+        None -> None
+        Some inner -> docpFencedText inner
+    _ -> None
+
+docpFencedText : Text -> Optional Text
+docpFencedText inner =
+  fence = docpMakeFence inner
+  Some (fence ++ "\n" ++ inner ++ "\n" ++ fence)
+
+docpFmtExample : [meta.Term meta.TermF] -> Optional Text
+docpFmtExample args =
+  match args with
+    [nTm, bodyTm] ->
+      match docpNatOf nTm with
+        None -> None
+        Some n ->
+          match docpUnparse (docpPeelLams (n Nat.+ 1) bodyTm) with
+            None -> None
+            Some inner -> Some ("``" ++ inner ++ "``")
+    _ -> None
+
+docpFmtExampleBlock : [meta.Term meta.TermF] -> Optional Text
+docpFmtExampleBlock args =
+  match args with
+    [nTm, bodyTm] ->
+      match docpNatOf nTm with
+        None -> None
+        Some n ->
+          match docpUnparse (docpPeelLams (n Nat.+ 1) bodyTm) with
+            None -> None
+            Some inner -> docpExampleBlockText inner
+    _ -> None
+
+docpExampleBlockText : Text -> Optional Text
+docpExampleBlockText inner =
+  fence = docpMakeFence inner
+  Some ("@typecheck " ++ fence ++ "\n" ++ inner ++ "\n" ++ fence)
+
+docpAnnotationInnerText : (Nat -> meta.Term meta.TermF -> Optional Text) -> meta.Term meta.TermF -> Optional Text
+docpAnnotationInnerText fmt tm =
+  match docpKindOf tm with
+    Some kind ->
+      if kind == "Transclude"
+        then
+          match docpSpine tm with
+            (_head, [arg]) ->
+              match docpTermOrDocText fmt arg with
+                None -> None
+                Some s -> Some ("{{" ++ s ++ "}}")
+            _ -> None
+        else docpTermOrDocText fmt tm
+    None -> docpTermOrDocText fmt tm
+
+docpAnnotationText : (Nat -> meta.Term meta.TermF -> Optional Text) -> meta.Term meta.TermF -> Optional Text
+docpAnnotationText fmt tm =
+  if docpIsBuilder tm docpHashDocEmbedAnnotation
+    then
+      match docpSpine tm with
+        (_head, [inner]) -> docpAnnotationInnerText fmt inner
+        _ -> None
+    else docpAnnotationInnerText fmt tm
+
+docpFmtAnnotations : (Nat -> meta.Term meta.TermF -> Optional Text) -> [meta.Term meta.TermF] -> Optional Text
+docpFmtAnnotations fmt anns =
+  match anns with
+    [] -> Some ""
+    ann +: rest ->
+      match docpAnnotationText fmt ann with
+        None -> None
+        Some a ->
+          match docpFmtAnnotations fmt rest with
+            None -> None
+            Some r -> Some (" " ++ a ++ r)
+
+docpSourceLinkText : meta.Term meta.TermF -> Optional Text
+docpSourceLinkText tm =
+  if docpIsBuilder tm docpHashDocEmbedTermLink
+    then
+      match docpSpine tm with
+        (_head, [delayTm]) -> docpTermNameText (docpDelayBody delayTm)
+        _ -> None
+    else if docpIsBuilder tm docpHashDocEmbedTypeLink
+      then
+        match docpSpine tm with
+          (_head, [typeTm]) ->
+            match docpTypeLinkText typeTm with
+              None -> None
+              Some n -> Some ("type " ++ n)
+          _ -> None
+      else None
+
+docpSourceElemText : (Nat -> meta.Term meta.TermF -> Optional Text) -> meta.Term meta.TermF -> Optional Text
+docpSourceElemText fmt tm =
+  match docpSpine tm with
+    (_head, [linkTm, annsTm]) ->
+      match docpSourceLinkText linkTm with
+        None -> None
+        Some linkText ->
+          match docpListElemsOf annsTm with
+            None -> None
+            Some anns ->
+              match docpFmtAnnotations fmt anns with
+                None -> None
+                Some annText -> Some (linkText ++ annText)
+    _ -> None
+
+docpFmtSourceElems : (Nat -> meta.Term meta.TermF -> Optional Text) -> [meta.Term meta.TermF] -> Optional Text
+docpFmtSourceElems fmt elems =
+  match elems with
+    [] -> Some ""
+    elem +: rest ->
+      match docpSourceElemText fmt elem with
+        None -> None
+        Some first ->
+          match docpFmtSourceElems fmt rest with
+            None -> None
+            Some restText ->
+              match rest with
+                [] -> Some first
+                _ -> Some (first ++ ", " ++ restText)
+
+docpFmtSource : (Nat -> meta.Term meta.TermF -> Optional Text) -> Text -> [meta.Term meta.TermF] -> Optional Text
+docpFmtSource fmt keyword args =
+  match args with
+    [listTm] ->
+      match docpListElemsOf listTm with
+        None -> None
+        Some elems ->
+          match docpFmtSourceElems fmt elems with
+            None -> None
+            Some body -> Some ("    " ++ keyword ++ "{" ++ body ++ "}")
+    _ -> None
+
+docpSigLinkText : meta.Term meta.TermF -> Optional Text
+docpSigLinkText tm =
+  if docpIsBuilder tm docpHashDocEmbedSignatureLink
+    then
+      match docpSpine tm with
+        (_head, [delayTm]) -> docpTermNameText (docpDelayBody delayTm)
+        _ -> None
+    else None
+
+docpFmtSigLinks : [meta.Term meta.TermF] -> Optional Text
+docpFmtSigLinks links =
+  match links with
+    [] -> Some ""
+    link +: rest ->
+      match docpSigLinkText link with
+        None -> None
+        Some first ->
+          match docpFmtSigLinks rest with
+            None -> None
+            Some restText ->
+              match rest with
+                [] -> Some first
+                _ -> Some (first ++ ", " ++ restText)
+
+docpFmtSignature : [meta.Term meta.TermF] -> Optional Text
+docpFmtSignature args =
+  match args with
+    [listTm] ->
+      match docpListElemsOf listTm with
+        None -> None
+        Some links ->
+          match docpFmtSigLinks links with
+            None -> None
+            Some body -> docpSignatureText links body
+    _ -> None
+
+docpSignatureText : [meta.Term meta.TermF] -> Text -> Optional Text
+docpSignatureText links body =
+  keyword = if docpLen links == 1 then "@signature" else "@signatures"
+  Some ("    " ++ keyword ++ "{" ++ body ++ "}")
+
+docpFmtSignatureInline : [meta.Term meta.TermF] -> Optional Text
+docpFmtSignatureInline args =
+  match args with
+    [embed] ->
+      match docpSigLinkText embed with
+        None -> None
+        Some s -> Some ("@inlineSignature{" ++ s ++ "}")
+    _ -> None
+
+docpSampleEmbedInline : meta.Term meta.TermF
+docpSampleEmbedInline =
+  $unison{{ Doc2.SpecialForm.EmbedInline (Any.Any (Doc2.LaTeXInline.LaTeXInline "")) }}
+
+-- Any.Any is a builtin constructor: stored expansions carry
+-- it as a TermF.Constructor over the builtin Any reference,
+-- while $unison templates carry it as a builtin TermF.Ref.
+docpIsAnyHead : meta.Term meta.TermF -> Boolean
+docpIsAnyHead tm =
+  match docpHeadCtor tm with
+    Some (r, cid) ->
+      docpRefEq r (meta.Reference.ReferenceBuiltin "Any") && cid == 0
+    None ->
+      match docpHeadRef tm with
+        Some r -> docpRefEq r (meta.Reference.ReferenceBuiltin "Any.Any")
+        None -> false
+
+docpSampleLatex : meta.Term meta.TermF
+docpSampleLatex = $unison{{ Doc2.LaTeXInline.LaTeXInline "" }}
+
+-- The latex pass-through shape from phase 3: a latex fence is
+-- stored as Special (EmbedInline (Any (LaTeXInline body))), so
+-- formatting it back to a latex fence reparses to the same
+-- shape. Every other Special form is not surface syntax and
+-- declines.
+docpFmtSpecial : [meta.Term meta.TermF] -> Optional Text
+docpFmtSpecial args =
+  match args with
+    [sf] ->
+      if docpIsCtorOf sf docpSampleEmbedInline
+        then
+          match docpSpine sf with
+            (_h2, [anyTm]) ->
+              if docpIsAnyHead anyTm
+                then
+                  match docpSpine anyTm with
+                    (_h3, [latexTm]) ->
+                      if docpIsCtorOf latexTm docpSampleLatex
+                        then
+                          match docpSpine latexTm with
+                            (_h4, [textTm]) ->
+                              match docpTextOf textTm with
+                                None -> None
+                                Some body -> Some ("```latex\n" ++ body ++ "\n```")
+                            _ -> None
+                        else None
+                    _ -> None
+                else None
+            _ -> None
+        else None
+    _ -> None
+
+docpKindOfHead : meta.Term meta.TermF -> meta.Term meta.TermF -> Optional Text
+docpKindOfHead tm head =
+  match docpStripAnnTm head with
+    meta.Term.Term _ (meta.ABT.Tm (meta.TermF.Ref r)) ->
+      match r with
+        meta.Reference.ReferenceDerived h _ix -> docpBuilderKindByHash (builtin.Meta.hashText h)
+        _ -> None
+    meta.Term.Term _ (meta.ABT.Tm (meta.TermF.Constructor cr)) ->
+      match cr with
+        meta.ConstructorReference.ConstructorReference r _cid ->
+          if docpRefEq r docpDoc2Ref then docpDoc2CtorKindOf tm else None
+    _ -> None
+
+docpFmt : Nat -> meta.Term meta.TermF -> Optional Text
+docpFmt depth tm =
+  match docpSpine tm with
+    (head, args) ->
+      match docpKindOfHead tm head with
+        None -> None
+        Some kind ->
+          if kind == "Word" then docpFmtWord args
+          else if kind == "Paragraph" then docpFmtListSep docpFmt depth " " args
+          else if kind == "UntitledSection" then docpFmtListSep docpFmt depth "\n\n" args
+          else if kind == "Section" then docpFmtSection docpFmt depth args
+          else if kind == "Join" then docpFmtListSep docpFmt depth "" args
+          else if kind == "Column" then docpFmtListSep docpFmt depth "\n" args
+          else if kind == "Group" then docpFmtGroup docpFmt depth args
+          else if kind == "BulletedList" then docpFmtBulleted docpFmt depth args
+          else if kind == "NumberedList" then docpFmtNumbered docpFmt depth args
+          else if kind == "Code" then docpFmtCode docpFmt depth args
+          else if kind == "CodeBlock" then docpFmtCodeBlock docpFmt args
+          else if kind == "Verbatim" then docpFmtVerbatim docpFmt depth args
+          else if kind == "Bold" then docpFmtEmph docpFmt depth args (Char.fromNat 42)
+          else if kind == "Italic" then docpFmtEmph docpFmt depth args (Char.fromNat 95)
+          else if kind == "Strikethrough" then docpFmtEmph docpFmt depth args (Char.fromNat 126)
+          else if kind == "NamedLink" then docpFmtNamedLink docpFmt depth args
+          else if kind == "Link" then docpFmtLink args
+          else if kind == "Transclude" then docpFmtTransclude docpFmt args
+          else if kind == "Eval" then docpFmtEvalFence args
+          else if kind == "EvalInline" then docpFmtEvalInline args
+          else if kind == "Example" then docpFmtExample args
+          else if kind == "ExampleBlock" then docpFmtExampleBlock args
+          else if kind == "Source" then docpFmtSource docpFmt "@source" args
+          else if kind == "FoldedSource" then docpFmtSource docpFmt "@foldedSource" args
+          else if kind == "Signature" then docpFmtSignature args
+          else if kind == "SignatureInline" then docpFmtSignatureInline args
+          else if kind == "Special" then docpFmtSpecial args
+          else None
+
+-- The formatExpression entry point: an empty formatted body
+-- (an empty document) must not decline, because Pretty.lit ""
+-- is empty and would be read as a decline.
+docpFormat : meta.Term meta.TermF -> Pretty Text
+docpFormat tm =
+  match docpFmt 1 tm with
+    Some s -> if s == "" then Pretty.lit "\n" else Pretty.lit s
+    None -> Pretty.empty
+
+
 Doc2.provider : Request {abilities.Literal Doc2} a -> {Exception} a
 Doc2.provider = cases
   { abilities.Literal.parseExpression body -> k } ->
     handle (k (docpExpand body)) with Doc2.provider
-  { abilities.Literal.formatExpression _term -> k } ->
-    handle (k Pretty.empty) with Doc2.provider
+  { abilities.Literal.formatExpression term -> k } ->
+    handle (k (docpFormat term)) with Doc2.provider
   { abilities.Literal.parsePattern _body -> k } ->
     handle (k (docpRaise 0 1 "Doc2 provider: pattern forms are not supported")) with Doc2.provider
   { abilities.Literal.formatPattern _pat -> k } ->

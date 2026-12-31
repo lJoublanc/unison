@@ -16,6 +16,7 @@
 -- a matching decoder branch here.
 module Unison.Runtime.MetaCompile
   ( compileTerm,
+    decodeOpenTerm,
     decodeProtoTerm,
     decodeSegment,
     decodeReference,
@@ -28,6 +29,7 @@ import Control.Monad (unless, when)
 import Data.Foldable (toList, traverse_)
 import Data.Functor.Identity (runIdentity)
 import Data.Map qualified as Map
+import Data.Sequence qualified as Seq
 import Data.Set qualified as Set
 import Data.String (fromString)
 import Data.Text (Text)
@@ -148,6 +150,98 @@ decodeProtoTerm v = case v of
         ProtoTerm <$> decodeProtoAbt abtVal
   _ -> shapeError "meta.Term (proto)" v
 
+-- | Decode a @meta.Term meta.TermF@ value into a source-level
+-- 'Term Symbol ()' without requiring it to be closed, for the
+-- @literal.unparse@ builtin (Doc migration phase 4, decision
+-- D9). The proto-term decoder path is preferred, so terms with
+-- client free variables (for example the lambda-abstracted
+-- examples in legacy documents) are accepted, unlike
+-- 'compileTerm' whose closedness check rejects them; splice
+-- references are rejected because a final expansion contains
+-- none. When the proto decoder cannot handle a shape (it has
+-- no record cases), fall back to the full 'decodeMetaTerm'
+-- decoder, which also accepts free variables but rejects
+-- splices. No binding validation is performed: unparsing only
+-- needs a printable tree.
+decodeOpenTerm :: Val -> Either Text (Term Symbol ())
+decodeOpenTerm val = case decodeProtoTerm val >>= protoToTerm of
+  Right tm -> Right tm
+  Left _ -> decodeMetaTerm val
+
+-- | Convert a decoded proto-term to an ordinary term, rejecting
+-- splice references. Mirrors the conversion in
+-- "Unison.Syntax.LiteralExpansion" with an empty pattern-splice
+-- replacement map (pattern splices reject).
+protoToTerm :: ProtoTerm Symbol () -> Either Text (Term Symbol ())
+protoToTerm (ProtoTerm out) = case out of
+  -- Provenance markers are identity wrappers inserted by
+  -- literal expansion; unparsing through them prints the
+  -- expansion itself (see 'decodeOpenTerm').
+  PTm (PApp (ProtoTerm (PTm (PApp (ProtoTerm (PTm (PRef r))) expansion))) _handler)
+    | r == Reference.Builtin "literal.mark" ->
+        protoToTerm expansion
+  PVar v -> Right (Term.var () v)
+  PAbs v body -> ABT.abs' () v <$> protoToTerm body
+  PCycle body -> ABT.cycle' () <$> protoToTerm body
+  PTm f -> ABT.tm' () <$> protoToF f
+
+protoToF :: ProtoF Symbol () -> Either Text (Term.F Symbol () () (Term Symbol ()))
+protoToF = \case
+  PApp f x -> Term.App <$> protoToTerm f <*> protoToTerm x
+  PLam body -> Term.Lam <$> protoToTerm body
+  PLet bnd body -> Term.Let False <$> protoToTerm bnd <*> protoToTerm body
+  PLetRec bs body -> Term.LetRec False <$> traverse protoToTerm bs <*> protoToTerm body
+  PIf c t e -> Term.If <$> protoToTerm c <*> protoToTerm t <*> protoToTerm e
+  PMatch scrut cases ->
+    Term.Match <$> protoToTerm scrut <*> traverse protoCase cases
+  PHandle h body -> Term.Handle <$> protoToTerm h <*> protoToTerm body
+  PAnn tm ty -> Term.Ann <$> protoToTerm tm <*> pure ty
+  PRef r -> Right (Term.Ref r)
+  PConstructor cr -> Right (Term.Constructor cr)
+  PRequest cr -> Right (Term.Request cr)
+  PLit lit -> Right $ case lit of
+    PNat n -> Term.Nat n
+    PInt i -> Term.Int i
+    PFloat f -> Term.Float f
+    PBoolean b -> Term.Boolean b
+    PText t -> Term.Text t
+    PChar c -> Term.Char c
+    PBytes bs ->
+      Term.App
+        (Term.builtin () (Text.pack "Bytes.fromList"))
+        (Term.list () (Term.nat () . fromIntegral <$> Bytes.toWord8s bs))
+  PList xs -> Term.List . Seq.fromList <$> traverse protoToTerm xs
+  PTermLink r -> Right (Term.TermLink r)
+  PTypeLink r -> Right (Term.TypeLink r)
+  PSpliced _ _ -> Left "literal.unparse: cannot unparse a splice reference"
+  where
+    protoCase (ProtoMatchCase pat guard body) =
+      MatchCase <$> protoPatToPattern pat <*> traverse protoToTerm guard <*> protoToTerm body
+
+protoPatToPattern :: ProtoPat Symbol () -> Either Text (Pattern ())
+protoPatToPattern = \case
+  PPUnbound -> Right (Pat.Unbound ())
+  PPVar _name -> Right (Pat.Var ())
+  PPBoolean b -> Right (Pat.Boolean () b)
+  PPInt i -> Right (Pat.Int () i)
+  PPNat n -> Right (Pat.Nat () n)
+  PPFloat f -> Right (Pat.Float () f)
+  PPText t -> Right (Pat.Text () t)
+  PPChar c -> Right (Pat.Char () c)
+  PPBytes bs -> Right (Pat.Bytes () bs)
+  PPConstructor cr pats -> Pat.Constructor () cr <$> traverse protoPatToPattern pats
+  PPAs _name p -> Pat.As () <$> protoPatToPattern p
+  PPEffectPure p -> Pat.EffectPure () <$> protoPatToPattern p
+  PPEffectBind cr pats k ->
+    Pat.EffectBind () cr <$> traverse protoPatToPattern pats <*> protoPatToPattern k
+  PPRecord fields -> Pat.RecordLiteral () . Map.fromList <$> traverse go fields
+  PPSequenceLiteral pats -> Pat.SequenceLiteral () <$> traverse protoPatToPattern pats
+  PPSequenceOp l op r ->
+    Pat.SequenceOp () <$> protoPatToPattern l <*> pure op <*> protoPatToPattern r
+  PPSpliced _ _ -> Left "literal.unparse: cannot unparse a pattern splice reference"
+  where
+    go (name, p) = (name,) <$> protoPatToPattern p
+
 decodeProtoAbt :: Val -> Either Text (ProtoABT Symbol ())
 decodeProtoAbt = \case
   BoxedVal (Data1 tag nameVal)
@@ -257,6 +351,26 @@ decodeSegment = \case
 -- meta.Term f wrapper
 -- ---------------------------------------------------------------
 
+-- | If the given @meta.Term@ value is an application of the
+-- @literal.mark@ builtin, return its expansion argument value.
+markExpansionOf :: Val -> Maybe Val
+markExpansionOf v = case v of
+  BoxedVal (Data2 tag _frees abtVal)
+    | tag == TT.metaTermTermTag ->
+        case abtVal of
+          BoxedVal (Data1 tag2 fVal)
+            | tag2 == TT.metaAbtTmTag ->
+                case fVal of
+                  BoxedVal (Data2 tag3 refVal expansionVal)
+                    | tag3 == TT.metaTermFAppTag ->
+                        case decodeReference refVal of
+                          Right r
+                            | r == Reference.Builtin "literal.mark" -> Just expansionVal
+                          _ -> Nothing
+                  _ -> Nothing
+          _ -> Nothing
+  _ -> Nothing
+
 decodeMetaTerm :: Val -> Either Text (Term Symbol ())
 decodeMetaTerm v = case v of
   BoxedVal (Data2 tag _freeVars abtVal)
@@ -309,10 +423,15 @@ decodeTermF = \case
         Term.recordSetBlock () <$> decodeList decodeText path <*> pure fields <*> decodeMetaTerm target
   -- App fn arg
   BoxedVal (Data2 tag fnVal argVal)
-    | tag == TT.metaTermFAppTag -> do
-        fn <- decodeMetaTerm fnVal
-        arg <- decodeMetaTerm argVal
-        pure (Term.app () fn arg)
+    | tag == TT.metaTermFAppTag ->
+        -- Unwrap literal.mark provenance markers (see
+        -- 'decodeOpenTerm').
+        case markExpansionOf fnVal of
+          Just expansionVal -> decodeMetaTerm expansionVal
+          Nothing -> do
+            fn <- decodeMetaTerm fnVal
+            arg <- decodeMetaTerm argVal
+            pure (Term.app () fn arg)
   -- Lam wraps an Abs Term
   BoxedVal (Data1 tag absVal)
     | tag == TT.metaTermFLamTag -> do

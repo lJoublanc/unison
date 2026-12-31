@@ -588,6 +588,7 @@ data Prim1
   | MDPS -- Meta.dependents
   | MNOR -- Meta.normalize
   | MHTX -- Meta.hashText
+  | LUNP -- literal.unparse
   deriving (Show, Eq, Ord, Enum, Bounded)
 
 -- The first six constructors are the ones the interpreter dispatches on
@@ -2741,6 +2742,7 @@ emitPOp ANF.MMTM = emitP2 MMTM
 emitPOp ANF.MLKP = emitP1 MLKP
 emitPOp ANF.MDPS = emitP1 MDPS
 emitPOp ANF.MHTX = emitP1 MHTX
+emitPOp ANF.LUNP = emitP1 LUNP
 -- non-prim translations
 emitPOp ANF.BLDS = Seq
 -- Bools

@@ -111,31 +111,21 @@ and the rendered output using `display`:
 
   basicFormatting : Doc2
   basicFormatting =
-    {{
-    # Basic formatting
+    {{# Basic formatting
     
-      Paragraphs are separated by one or more blanklines.
-      Sections have a title and 0 or more paragraphs or other
-      section elements.
+      Paragraphs are separated by one or more blanklines. Sections have a title and 0 or more paragraphs or other section elements.
       
-      Text can be **bold**, __italicized__, ~~strikethrough~~,
-      or `monospaced` (or `monospaced`).
+      Text can be **bold**, __italicized__, ~~strikethrough~~, or `monospaced` (or `monospaced`).
       
       You can link to Unison terms, types, and external URLs:
       
       * [An external url](https://unisonweb.org)
-      * {Some} is a term link; {type Optional} is a type link
-      * [A named type link]({type Optional}) and
-        [a named term link]({Some}). Term links are handy for
-        linking to other documents!
+      * {Optional.Some} is a term link; {type Some} is a type link
+      * [A named type link]({type Some}) and [a named term link]({Optional.Some}). Term links are handy for linking to other documents!
       
-      You can use `{{ .. }}` to escape out to regular Unison
-      syntax, for instance {{ docWord "__not bold__" }}. This is
-      useful for creating documents programmatically or just
-      including other documents.
+      You can use `{{ .. }}` to escape out to regular Unison syntax, for instance {{syntax.docWord "__not bold__"}}. This is useful for creating documents programmatically or just including other documents.
       
-      __Next up:__ {lists}
-    }}
+      __Next up:__ {lists}}}
 
 > display basicFormatting
 
@@ -166,14 +156,11 @@ and the rendered output using `display`:
 
   lists : Doc2
   lists =
-    {{
-    # Lists
+    {{# Lists
     
       ## Bulleted lists
       
-         Bulleted lists can use `+`, `-`, or `*` for the bullets
-         (though the choice will be normalized away by the
-         pretty-printer). They can be nested, to any depth:
+         Bulleted lists can use `+`, `-`, or `*` for the bullets (though the choice will be normalized away by the pretty-printer). They can be nested, to any depth:
          
          * A
          * B
@@ -187,23 +174,19 @@ and the rendered output using `display`:
          2. B
          3. C
          
-         The first number of the list determines the starting
-         number in the rendered output. The other numbers are
-         ignored:
+         The first number of the list determines the starting number in the rendered output. The other numbers are ignored:
          
          10. A
          11. B
          12. C
          
-         Numbered lists can be nested as well, and combined with
-         bulleted lists:
+         Numbered lists can be nested as well, and combined with bulleted lists:
          
          1. Wake up.
             * What am I doing here?
             * In this nested list.
          2. Take shower.
-         3. Get dressed.
-    }}
+         3. Get dressed.}}
 
 > display lists
 
@@ -249,17 +232,16 @@ and the rendered output using `display`:
   evaluation : Doc2
   evaluation =
     use Nat * +
-    {{
-    # Evaluation
+    {{# Evaluation
     
-      Expressions can be evaluated inline, for instance
-      @eval{1 + 1}.
+      Expressions can be evaluated inline, for instance @eval{1 Nat.+ 1}.
       
       Blocks of code can be evaluated as well, for instance:
       
       ```
-      id x = x
-      id (sqr 10)
+      let
+        id x = x
+        id (sqr 10)
       ```
       
       also:
@@ -270,14 +252,15 @@ and the rendered output using `display`:
         _ -> "goodbye"
       ```
       
-      To include a typechecked snippet of code without
-      evaluating it, you can do:
+      To include a typechecked snippet of code without evaluating it, you can do:
       
       @typecheck ```
-      cube : Nat -> Nat
-      cube x = x * x * x
-      ```
-    }}
+      let
+        use Nat *
+        cube : Nat -> Nat
+        cube x = x * x * x
+        ()
+      ```}}
 
 > display evaluation
 
@@ -312,8 +295,7 @@ and the rendered output using `display`:
   includingSource : Doc2
   includingSource =
     use Nat +
-    {{
-    # Including Unison source code
+    {{# Including Unison source code
     
       Unison definitions can be included in docs. For instance:
       
@@ -323,11 +305,9 @@ and the rendered output using `display`:
       
           @foldedSource{type Optional, sqr}
       
-      You can also include just a signature, inline, with
-      @inlineSignature{sqr}, or you can include one or more
-      signatures as a block:
+      You can also include just a signature, inline, with @inlineSignature{sqr}, or you can include one or more signatures as a block:
       
-          @signatures{sqr, +}
+          @signatures{sqr, Nat.+}
       
       Or alternately:
       
@@ -335,18 +315,10 @@ and the rendered output using `display`:
       
       ## Inline snippets
       
-         You can include typechecked code snippets inline, for
-         instance:
+         You can include typechecked code snippets inline, for instance:
          
-         * {{ docExample 2 do f x -> f x + sqr 1 }} - the `2`
-           says to ignore the first two arguments when
-           rendering. In richer renderers, the `sqr` link will
-           be clickable.
-         * If your snippet expression is just a single function
-           application, you can put it in double backticks, like
-           so: ``sqr x``. This is equivalent to
-           {{ docExample 1 do x -> sqr x }}.
-    }}
+         * {{syntax.docExample 2 do f x -> f x Nat.+ sqr 1}} - the `2` says to ignore the first two arguments when rendering. In richer renderers, the `sqr` link will be clickable.
+         * If your snippet expression is just a single function application, you can put it in double backticks, like so: ``sqr x``. This is equivalent to {{syntax.docExample 1 do x -> sqr x}}.}}
 
 > display includingSource
 
@@ -398,11 +370,9 @@ and the rendered output using `display`:
 
   nonUnisonCodeBlocks : Doc2
   nonUnisonCodeBlocks =
-    {{
-    # Non-Unison code blocks
+    {{# Non-Unison code blocks
     
-      Use three or more single quotes to start a block with no
-      syntax highlighting:
+      Use three or more single quotes to start a block with no syntax highlighting:
       
       '''
          _____     _             
@@ -412,8 +382,7 @@ and the rendered output using `display`:
         
       '''
       
-      You can use three or more backticks plus a language name
-      for blocks with syntax highlighting:
+      You can use three or more backticks plus a language name for blocks with syntax highlighting:
       
       ``` Haskell
       -- A fenced code block which isn't parsed by Unison
@@ -424,8 +393,7 @@ and the rendered output using `display`:
       // A fenced code block which isn't parsed by Unison
       def reverse[A](xs: List[A]) = 
         xs.foldLeft(Nil : List[A])((acc,a) => a +: acc)
-      ```
-    }}
+      ```}}
 
 > display nonUnisonCodeBlocks
 
@@ -460,60 +428,22 @@ and the rendered output using `display`:
 
   otherElements : Doc2
   otherElements =
-    {{
-    There are also asides, callouts, tables, tooltips, and more.
-    These don't currently have special syntax; just use the
-    `{{ }}` syntax to call these functions directly.
+    use literal mark
+    {{There are also asides, callouts, tables, tooltips, and more. These don't currently have special syntax; just use the `{{ }}` syntax to call these functions directly.
     
         @signatures{docAside, docCallout, docBlockquote, docTooltip, docTable}
     
-    This is an aside. {{
-    docAside
-      ({{
-      Some extra detail that doesn't belong in main text.
-      }} : Doc2) }}
+    This is an aside. {{syntax.docAside ((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "Some", syntax.docWord "extra", syntax.docWord "detail", syntax.docWord "that", syntax.docWord "doesn't", syntax.docWord "belong", syntax.docWord "in", syntax.docWord "main", syntax.docWord "text."]]) : Doc2)}}
     
-    {{
-    docCallout
-      None {{ This is an important callout, with no icon. }} }}
+    {{syntax.docCallout Optional.None (syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "This", syntax.docWord "is", syntax.docWord "an", syntax.docWord "important", syntax.docWord "callout,", syntax.docWord "with", syntax.docWord "no", syntax.docWord "icon."]])}}
     
-    {{
-    docCallout
-      (Some {{ 🌻 }})
-      {{
-      This is an important callout, with an icon. The text wraps
-      onto multiple lines.
-      }} }}
+    {{syntax.docCallout (Optional.Some (syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "🌻"]])) (syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "This", syntax.docWord "is", syntax.docWord "an", syntax.docWord "important", syntax.docWord "callout,", syntax.docWord "with", syntax.docWord "an", syntax.docWord "icon.", syntax.docWord "The", syntax.docWord "text", syntax.docWord "wraps", syntax.docWord "onto", syntax.docWord "multiple", syntax.docWord "lines."]])}}
     
-    {{
-    docBlockquote
-      ({{
-      "And what is the use of a book," thought Alice, "without
-      pictures or conversation?"
-      
-      __Lewis Carroll, Alice's Adventures in Wonderland__
-      }} : Doc2) }}
+    {{syntax.docBlockquote ((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "\"And", syntax.docWord "what", syntax.docWord "is", syntax.docWord "the", syntax.docWord "use", syntax.docWord "of", syntax.docWord "a", syntax.docWord "book,\"", syntax.docWord "thought", syntax.docWord "Alice,", syntax.docWord "\"without", syntax.docWord "pictures", syntax.docWord "or", syntax.docWord "conversation?\""], syntax.docParagraph [syntax.docItalic (syntax.docParagraph [syntax.docWord "Lewis", syntax.docWord "Carroll,", syntax.docWord "Alice's", syntax.docWord "Adventures", syntax.docWord "in", syntax.docWord "Wonderland"])]]) : Doc2)}}
     
-    {{
-    docTooltip ({{ Hover over me }} : Doc2) {{ Extra detail }}
-    }}
+    {{syntax.docTooltip ((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "Hover", syntax.docWord "over", syntax.docWord "me"]]) : Doc2) (syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "Extra", syntax.docWord "detail"]])}}
     
-    {{
-    docTable
-      [ [ ({{ a }} : Doc2)
-        , ({{ b }} : Doc2)
-        , ({{
-          A longer paragraph that will split onto multiple
-          lines, such that this row occupies multiple lines in
-          the rendered table.
-          }} : Doc2)
-        ]
-      , [ ({{ Some text }} : Doc2)
-        , ({{ More text }} : Doc2)
-        , ({{ Zounds! }} : Doc2)
-        ]
-      ] }}
-    }}
+    {{syntax.docTable [[((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "a"]]) : Doc2), ((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "b"]]) : Doc2), ((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "A", syntax.docWord "longer", syntax.docWord "paragraph", syntax.docWord "that", syntax.docWord "will", syntax.docWord "split", syntax.docWord "onto", syntax.docWord "multiple", syntax.docWord "lines,", syntax.docWord "such", syntax.docWord "that", syntax.docWord "this", syntax.docWord "row", syntax.docWord "occupies", syntax.docWord "multiple", syntax.docWord "lines", syntax.docWord "in", syntax.docWord "the", syntax.docWord "rendered", syntax.docWord "table."]]) : Doc2)], [((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "Some", syntax.docWord "text"]]) : Doc2), ((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "More", syntax.docWord "text"]]) : Doc2), ((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "Zounds!"]]) : Doc2)]]}}}}
 
 > display otherElements
 
@@ -562,21 +492,19 @@ Lastly, it's common to build longer documents including subdocuments via `{{ sub
 
   doc.guide : Doc2
   doc.guide =
-    {{
-    # Unison computable documentation
+    {{# Unison computable documentation
     
-      {{ basicFormatting }}
+      {{basicFormatting}}
       
-      {{ lists }}
+      {{lists}}
       
-      {{ evaluation }}
+      {{evaluation}}
       
-      {{ includingSource }}
+      {{includingSource}}
       
-      {{ nonUnisonCodeBlocks }}
+      {{nonUnisonCodeBlocks}}
       
-      {{ otherElements }}
-    }}
+      {{otherElements}}}}
 
 > display doc.guide
 

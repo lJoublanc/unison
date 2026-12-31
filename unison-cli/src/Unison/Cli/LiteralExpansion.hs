@@ -6,6 +6,7 @@ module Unison.Cli.LiteralExpansion
   ( runLiteralExpansion,
     runLiteralFormat,
     runLiteralPatternFormat,
+    scanTypedHandlerFor,
   )
 where
 
@@ -235,12 +236,22 @@ runTypedExpansionFor env names uf cache _ann sort expectedTyAnn body = do
           Right protoPat -> Right (Just (ProtoPatternExpansion handlerRef protoPat))
 
 scanTypedHandler :: Env -> Names -> UnisonFile Symbol Ann -> Type Symbol () -> IO (Either ExpansionError (Maybe (Reference, Type Symbol ())))
-scanTypedHandler env names uf expectedTy = case typeHeadRef expectedTy of
+scanTypedHandler env names uf = scanTypedHandlerFor env (shadowedNamesOf names uf)
+
+-- | The candidate scan behind 'scanTypedHandler', against an
+-- explicit names snapshot with no file-local shadowing. Exported
+-- for legacy Doc2 routing at view time (Doc migration phase 4,
+-- decision D6), which runs the same scan for the Doc2 type
+-- against the current branch names to find the registered
+-- provider whose @formatExpression@ should print unmarked
+-- Doc2-shaped terms.
+scanTypedHandlerFor :: Env -> Names -> Type Symbol () -> IO (Either ExpansionError (Maybe (Reference, Type Symbol ())))
+scanTypedHandlerFor env names expectedTy = case typeHeadRef expectedTy of
   Nothing -> pure (Right Nothing)
-  Just href -> case typeLeafName (shadowedNamesOf names uf) href of
+  Just href -> case typeLeafName names href of
     Nothing -> pure (Right Nothing)
     Just leaf -> do
-          let shadowed = shadowedNamesOf names uf
+          let shadowed = names
               candidateNames = [(n, r) | (n, Referent.Ref r) <- Relation.toList shadowed.terms, secondLastSegmentText n == Just leaf]
               byRef = Map.fromListWith (++) [(r, [n]) | (n, r) <- candidateNames]
           checked <- traverse checkCandidate (Map.toList byRef)

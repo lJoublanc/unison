@@ -195,6 +195,7 @@ data POp
   | MDPS -- Meta.dependents
   | MNOR -- Meta.normalize
   | MHTX -- Meta.hashText
+  | LUNP -- literal.unparse
   deriving (Show, Eq, Ord, Enum, Bounded)
 
 -- | What running an operation involves besides computing a result from its
@@ -372,6 +373,7 @@ opKind op = case op of
   MRUN -> CallingOp
   MNOR -> PureOp
   MHTX -> PureOp
+  LUNP -> PureOp
   MLOD -> EffectfulOp
   MSTR -> EffectfulOp
   MDDS -> EffectfulOp
@@ -556,6 +558,7 @@ pOpCode op = case op of
   MRUN -> 169
   MNOR -> 170
   MHTX -> 171
+  LUNP -> 172
 
 pOpAssoc :: [(POp, Word16)]
 pOpAssoc = map (\op -> (op, pOpCode op)) [minBound .. maxBound]

@@ -328,7 +328,17 @@ data MetaCallbacksRT = MetaCallbacksRT
     metaLookup :: Val -> IO Val,
     -- | How Meta.dependents (MDPS) returns the references that
     -- directly depend on the given Link.Term.
-    metaDependents :: Val -> IO Val
+    metaDependents :: Val -> IO Val,
+    -- | How literal.unparse (LUNP) decodes a meta.Term meta.TermF
+    -- closure (via the proto-term decoder, so terms with client
+    -- free variables are accepted) and renders it with TermPrinter
+    -- under a builtin-names-only PPE, returning the source text
+    -- as a Text Val.
+    -- Pure apart from the plumbing (which lives in the ucm package
+    -- together with the MetaCompile decoder), so it is registered
+    -- untracked like Meta.hashText and runs inside the sandboxed
+    -- literal executor. baseCCache supplies a stub.
+    metaLiteralUnparse :: Val -> IO Val
   }
 
 noMetaCallbacks :: MetaCallbacksRT
@@ -348,7 +358,8 @@ noMetaCallbacks =
       metaDeleteTerm = unary "Meta.deleteTerm",
       metaMoveTerm = _binary "Meta.moveTerm",
       metaLookup = unary "Meta.lookup",
-      metaDependents = unary "Meta.dependents"
+      metaDependents = unary "Meta.dependents",
+      metaLiteralUnparse = unary "literal.unparse"
     }
   where
     unary name _ = fail (name <> " requires a live UCM evaluation")

@@ -43,6 +43,7 @@ import Data.Text (isPrefixOf)
 import Data.Text as Text (unpack)
 import System.FilePath
 import Unison.ABT qualified as ABT
+import Unison.Builtin qualified as Bltin
 import Unison.Builtin.Decls qualified as RF
 import Unison.Codebase.CodeLookup (CodeLookup (..))
 import Unison.Codebase.MainTerm (builtinIOTestTypes, builtinMain)
@@ -66,6 +67,7 @@ import Unison.Parser.Ann (Ann (External))
 import Unison.Prelude
 import Unison.PrettyPrintEnv
 import Unison.PrettyPrintEnv qualified as PPE
+import Unison.PrettyPrintEnv.Names qualified as PPENames
 import Unison.Reference (Reference)
 import Unison.Reference qualified as RF
 import Unison.Referent qualified as RF (pattern Con, pattern Ref)
@@ -100,7 +102,8 @@ import Unison.Runtime.Machine
     refNumsTm,
     refNumsTy,
   )
-import Unison.Runtime.Machine.Types (MetaCallbacksRT (..))
+import Unison.Runtime.Machine.Types (MetaCallbacksRT (..), noMetaCallbacks)
+import Unison.Runtime.IOSource qualified as IOSource
 import Unison.Runtime.MetaCompile qualified as MetaC
 import Unison.Runtime.MetaDecompile qualified as MetaDecomp
 import Unison.Runtime.MetaTags qualified as TT
@@ -118,6 +121,7 @@ import Unison.Syntax.TermPrinter
 import Unison.Term qualified as Tm
 import Unison.Type qualified as Type
 import Unison.Typechecker.TypeLookup qualified as TL
+import Unison.UnisonFile.Names qualified as UFNames
 import Unison.Util.Bytes qualified as UBytes
 import Unison.Util.Deque qualified as USeq
 import Unison.Util.EnumContainers as EC
@@ -581,7 +585,15 @@ interpEvalDirect ::
   IO (Either Error (Response DecompError, Term Symbol))
 interpEvalDirect activeThreads cleanupThreads ctxVar prof cl metaPut ppe tm =
   catchErrors $ do
-    ctx <- readIORef ctxVar
+    ctx0 <- readIORef ctxVar
+    -- Loading the batch pre-evaluates top-level constants
+    -- through the cache (preEvalTopLevelConstants) before
+    -- evalInContext installs the EvalCtx-aware callbacks, so
+    -- install the pure static callbacks first: pure primops
+    -- called from constants (literal.unparse and Meta.linkRef
+    -- in literal provider helpers) must already work there,
+    -- in sandboxed evaluations as well as ordinary ones.
+    let ctx = ctx0 {ccache = (ccache ctx0) {metaCallbacks = staticMetaCallbacks}}
     (tyrs, tmrs) <- collectDeps cl tm
     (ctx, _) <- loadDeps cl ppe ctx tyrs tmrs
     (ctx, _, init) <- prepareEvaluation ppe tm ctx
@@ -1211,6 +1223,14 @@ evalInContext ppe cl metaPut ctx prof activeThreads w = do
             pure (BoxedVal (ListC (USeq.fromList (toLink <$> deps))))
         _ -> pure (BoxedVal (ListC mempty))
 
+      -- Render a meta.Term meta.TermF Val as source text for the
+      -- @literal.unparse@ builtin (Doc migration phase 4, D9):
+      -- decode via the proto-term path (accepting client free
+      -- variables) and print with TermPrinter. See
+      -- 'metaUnparseVal' for the pretty-print environment used.
+      metaLiteralUnparseF :: Val -> IO Val
+      metaLiteralUnparseF val = pure (metaUnparseVal val)
+
       callbacks =
         MetaCallbacksRT
           { metaDecompile = metaDecom,
@@ -1227,7 +1247,8 @@ evalInContext ppe cl metaPut ctx prof activeThreads w = do
             metaDeleteTerm = metaDeleteTermF,
             metaMoveTerm = metaMoveTermF,
             metaLookup = metaLookupF,
-            metaDependents = metaDependentsF
+            metaDependents = metaDependentsF,
+            metaLiteralUnparse = metaLiteralUnparseF
           }
   outcome <-
     tryJust caught $
@@ -1240,6 +1261,52 @@ evalInContext ppe cl metaPut ctx prof activeThreads w = do
   case outcome of
     Left failed -> pure (Left (failed decom))
     Right () -> Right . first mkResponse . decom <$> readIORef r
+
+-- | Render a @meta.Term meta.TermF@ Val as source text for
+-- @literal.unparse@: decode via the proto-term path (accepting
+-- client free variables, unlike 'MetaC.compileTerm') and print
+-- with TermPrinter at width zero (never break). The
+-- pretty-print environment contains only builtin and IOSource
+-- names: a truly empty PPE prints builtin references as
+-- hash-only text
+-- (@#Nat.+@), which does not reparse, while derived references
+-- must print as hash text for the view-time demangling step.
+-- Malformed inputs render as empty text, mirroring
+-- Meta.hashText.
+metaUnparseVal :: Val -> Val
+metaUnparseVal val = case MetaC.decodeOpenTerm val of
+  Left _ -> BoxedVal (TextC Util.Text.empty)
+  Right tm -> BoxedVal (TextC (Util.Text.fromText (P.toPlain 0 (pretty builtinNamesPPE tm))))
+
+builtinNamesPPE :: PPE.PrettyPrintEnv
+builtinNamesPPE =
+  PPENames.makePPE
+    (PPENames.hqNamer 10 (Bltin.names <> UFNames.typecheckedToNames IOSource.typecheckedFile'))
+    PPENames.dontSuffixify
+
+-- | Pure 'Meta.linkRef' without EvalCtx backmapping, for
+-- pre-evaluation of top-level constants (see
+-- 'staticMetaCallbacks'). References in compiled constants
+-- are codebase references, so the identity backmap is exact
+-- there.
+metaLinkRefPure :: Val -> IO Val
+metaLinkRefPure = \case
+  BoxedVal (Foreign (WrapReferent (RF.Ref r))) -> pure (encodeMetaReference r)
+  _ -> pure (encodeMetaReference (RF.Builtin "Meta.linkRef: bad input"))
+
+-- | The pure Meta callbacks, installed on the cache before
+-- evaluation proper (see 'interpEvalDirect'): batch loading
+-- pre-evaluates top-level constants through the cache before
+-- 'evalInContext' installs its EvalCtx-aware callbacks, and
+-- pure primops called from those constants must work there.
+-- All other callbacks keep the stub behaviour until
+-- 'evalInContext' replaces the whole record.
+staticMetaCallbacks :: MetaCallbacksRT
+staticMetaCallbacks =
+  noMetaCallbacks
+    { metaLinkRef = metaLinkRefPure,
+      metaLiteralUnparse = pure . metaUnparseVal
+    }
 
 -- | @Left t@ as a runtime @Either Text x@ closure.
 metaLeftText :: Text -> Val

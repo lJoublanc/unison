@@ -122,6 +122,7 @@ prim1 _env !stk MHTX _ = pure stk
 prim1 _env !stk MDTM _ = pure stk
 prim1 _env !stk MLKP _ = pure stk
 prim1 _env !stk MDPS _ = pure stk
+prim1 _env !stk LUNP _ = pure stk
 {-# INLINE prim1 #-}
 
 -- Wrap an implementation to act on an index on two indices

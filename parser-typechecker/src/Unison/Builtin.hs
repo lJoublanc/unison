@@ -695,6 +695,16 @@ builtinsSrc =
       -- meta.Hash -> Text (the hash's `#<base32>` source form, so
       -- pure formatters can render derived references reparseably)
       Type.metaHash () --> text,
+    B "literal.unparse" $
+      -- meta.Term meta.TermF -> Text (rendered with TermPrinter
+      -- under a builtin-names-only PPE, so derived references
+      -- print as hash text for the view-time demangling step;
+      -- empty text when
+      -- the input is not a well-formed meta.Term). Pure, so
+      -- sandboxed literal providers can call it from
+      -- formatExpression to render embedded terms canonically
+      -- (Doc migration phase 4, decision D9).
+      Type.app () (Type.metaTerm ()) (Type.metaTermF ()) --> text,
     B "Meta.aliasTerm" $
       -- Link.Term -> Text -> {IO} ()
       -- Schedule an @alias.term@ binding the existing reference under

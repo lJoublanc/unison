@@ -1,24 +1,38 @@
-# literal-doc-provider: the Doc2 provider's parse half
+# literal-doc-provider: the Doc2 provider's parse and format halves
 
-Phase 3 of the Doc-to-literal migration
-(`tlm/doc-literal-migration-plan.md` §9 item 3, issue
-lJoublanc/unison\#34): a registered `Doc2.*` handler now handles
-bare `{{...}}` forms in `Doc2`-typed positions (the `Doc2`
-exclusion in `scanTypedHandler` is removed). `Doc2.provider`,
-defined in `doc-provider.u` next to this transcript (a vendored
-subset of `@rlmark/parsing` 3.0.0 plus the provider), parses the
-body on the `Parse` ability and claims splices for the
-code-bearing forms: transclusions, `@eval` (inline and fenced),
-`@typecheck` fences, examples, and type links. Term links splice
-as ordinary terms, which parse to the same delayed reference
-terms the built-in parser stores. `formatExpression` declines
-(`Pretty.empty`), so stored documents keep printing through the
-built-in `prettyDoc2_` until phase 4; refreshing a definition
-below therefore shows the same facsimile either way, and the
-watches here compare evaluated values instead.
+Phase 3 implemented the parse half (`parseExpression`); phase 4
+adds the format half (`formatExpression`, plan section 9 item
+4). A registered `Doc2.*` handler now handles bare `{{...}}`
+forms in `Doc2`-typed positions (the `Doc2` exclusion in
+`scanTypedHandler` is removed). `Doc2.provider`, defined in
+`doc-provider.u` next to this transcript (a vendored subset of
+`@rlmark/parsing` 3.0.0 plus the provider), parses the body on
+the `Parse` ability and claims splices for the code-bearing
+forms: transclusions, `@eval` (inline and fenced),
+`@typecheck` fences, examples, and type links. Term links
+splice as ordinary terms, which parse to the same delayed
+reference terms the built-in parser stores.
+
+`formatExpression` reconstructs the markdown surface from a
+stored expansion, rendering embedded terms exclusively with
+the builtin `literal.unparse` primop (decision D9), which
+decodes a `meta.Term` via the proto-term decoder (terms with
+client free variables are accepted) and prints it with
+TermPrinter under a builtin-names-only PPE. A definition
+parsed by the provider earns its provenance marker only when
+the formatted body reparses to the identical expansion
+(width-zero round-trip check), so the `view` facsimiles below
+prove the round-trip for every inner form. Unmarked legacy
+documents (parsed by the built-in fallback, before the
+provider was loaded or in unannotated positions) are routed
+through the same formatter at view time (decision D6); with
+no provider registered they print as raw Doc2 applications,
+shown by the first `view` below.
 
 Before the provider is loaded, bare forms keep their built-in
-meaning (the fallback stays until a later phase):
+meaning (the fallback stays until a later phase), and a legacy
+document views as raw Doc2 applications, because the Haskell
+facsimile printer is gone (decision D6):
 
 ``` unison
 fallbackBare = {{Hello **world**}}
@@ -69,6 +83,19 @@ scratch/main> add
     3 | > fallbackBare == fallbackAnnotated
           ⧩
           true
+```
+
+``` ucm
+scratch/main> view fallbackAnnotated
+
+  fallbackAnnotated : Doc2
+  fallbackAnnotated =
+    docUntitledSection
+      [ docParagraph
+          [ docWord "Hello"
+          , docBold (docParagraph [docWord "world"])
+          ]
+      ]
 ```
 
 ``` ucm :hide
@@ -584,18 +611,231 @@ scratch/main> add
           true
 ```
 
-Refreshing a definition parsed by the provider reprints it
-through `prettyDoc2_` (no marker is earned while
-`formatExpression` declines), so view output is unchanged:
+`literal.unparse` renders a `meta.Term` value as source text
+(and is what the provider's formatter uses for embedded
+terms, inside the sandbox):
+
+``` unison
+> literal.unparse $unison{{ 1 Nat.+ 2 }}
+> literal.unparse $unison{{ (x -> x Nat.+ 1) }}
+```
+
+``` ucm :added-by-ucm
+  Loading changes detected in scratch.u.
+
+  No changes found.
+
+    1 | > literal.unparse $unison{{ 1 Nat.+ 2 }}
+          ⧩
+          "1 Nat.+ 2"
+
+    2 | > literal.unparse $unison{{ (x -> x Nat.+ 1) }}
+          ⧩
+          "x -> x Nat.+ 1"
+```
+
+An `@eval` segment mentioning an enclosing local binder
+splices a term with a client free variable; formatting it
+back through the proto-term decoder accepts the free
+variable, and the width-zero round-trip check earns the
+marker:
+
+``` unison
+evalLocal : Doc2
+evalLocal =
+  y = 41
+  {{result @eval{y Nat.+ 1}}}
+```
+
+``` ucm :added-by-ucm
+  Loading changes detected in scratch.u.
+
+  + evalLocal : Doc2
+
+  Run `update` to apply these changes to your codebase.
+```
 
 ``` ucm
-scratch/main> view richAnnotated
+scratch/main> add
+
+  Okay, I'm searching the branch for code that needs to be
+  updated...
+
+  Done.
+```
+
+Definitions parsed by the provider print back through its
+`formatExpression` (the round-trip check passed at `add`
+time, or the raw expansion would print instead). The legacy
+`richBare` and `fallbackAnnotated` documents, which carry no
+marker, are routed through the same formatter at view time:
+
+``` ucm
+scratch/main> view richAnnotated richBare fallbackAnnotated evalLocal
+
+  evalLocal : Doc2
+  evalLocal =
+    use Nat +
+    y = 41
+    ({{result @eval{y Nat.+ 1}}} : Doc2)
+
+  fallbackAnnotated : Doc2
+  fallbackAnnotated = {{Hello **world**}}
 
   richAnnotated : Doc2
   richAnnotated =
     use Nat +
+    {{Hello **world** {eqTarget} @eval{1 Nat.+ 2}     @source{eqTarget, type EqType} end}}
+
+  richBare : Doc2
+  richBare =
+    use Nat +
+    {{Hello **world** {eqTarget} @eval{1 Nat.+ 2}     @source{eqTarget, type EqType} end}}
+```
+
+Every inner form's facsimile proves its width-zero
+round-trip (a failed reparse would lose the marker and print
+the raw expansion):
+
+```` ucm
+scratch/main> view basic headingDoc listDoc codeSpans exampleDoc linksDoc transcludeDoc evalInlineDoc evalFenceDoc typecheckDoc sourceDoc fenceDoc latexDoc verbatimDoc emptyDoc unicodeDoc
+
+  basic : Doc2
+  basic = {{Hello **world** and __italic__ and ~~gone~~ text}}
+
+  codeSpans : Doc2
+  codeSpans =
+    {{Use `x + 1` and ``[1, 2]`` and `mono words` here}}
+
+  emptyDoc : Doc2
+  emptyDoc =
     {{
-    Hello **world** {eqTarget} @eval{ 1 + 2 }
-        @source{eqTarget, type EqType} end
     }}
+
+  evalFenceDoc : Doc2
+  evalFenceDoc =
+    use Nat +
+    {{Before
+    
+    ```
+    40 Nat.+ 2
+    ```
+    
+    After}}
+
+  evalInlineDoc : Doc2
+  evalInlineDoc =
+    use Nat +
+    {{result: @eval{1 Nat.+ 2} done}}
+
+  exampleDoc : Doc2
+  exampleDoc =
+    use Nat +
+    {{try ``1 Nat.+ 2`` now}}
+
+  fenceDoc : Doc2
+  fenceDoc =
+    {{Text before
+    
+    ``` unison
+    x = 1
+    ```
+    
+    ``` haskell
+    y = 2
+    ```
+    
+    ``` mermaid
+    graph TD; A-->B
+    ```}}
+
+  headingDoc : Doc2
+  headingDoc =
+    {{# Heading
+    
+      para under heading
+      
+      ## Sub heading
+      
+         more text}}
+
+  latexDoc : Doc2
+  latexDoc =
+    {{```latex
+    x^2 + y^2
+    ```}}
+
+  linksDoc : Doc2
+  linksDoc =
+    {{Term {eqTarget} and type {type Optional} and ability {type IO} and named [the site](https://example.org) end}}
+
+  listDoc : Doc2
+  listDoc =
+    {{* one
+    * two words
+      * nested
+    * three
+    
+    1. first
+    2. second}}
+
+  sourceDoc : Doc2
+  sourceDoc =
+    {{    @source{eqTarget, type EqType eqTarget {{eqDoc}}}
+    
+        @signature{eqTarget}
+    
+    @inlineSignature{eqTarget}}}
+
+  transcludeDoc : Doc2
+  transcludeDoc = {{before {{eqDoc}} after}}
+
+  typecheckDoc : Doc2
+  typecheckDoc =
+    use Nat +
+    {{@typecheck ```
+    let
+      use Nat +
+      x = 40
+      x + 2
+    ```}}
+
+  unicodeDoc : Doc2
+  unicodeDoc = {{café **wörld** ☃ snow}}
+
+  verbatimDoc : Doc2
+  verbatimDoc =
+    {{'''
+      indented code
+        more indent
+    '''}}
+````
+
+The printed form reloads as a bare form with no change (the
+view-edit-load round-trip):
+
+``` unison
+richAnnotated : Doc2
+richAnnotated = {{Hello **world** {eqTarget} @eval{1 Nat.+ 2} @source{eqTarget, type EqType} end}}
+
+> richAnnotated == richBare
+```
+
+``` ucm :added-by-ucm
+  Loading changes detected in scratch.u.
+
+  No changes found.
+
+    4 | > richAnnotated == richBare
+          ⧩
+          true
+```
+
+``` ucm
+scratch/main> add
+
+  Okay, I'm searching the branch for code that needs to be
+  updated...
+
+  Done.
 ```

@@ -531,6 +531,18 @@ exec env henv !_activeThreads !stk !k _ (Prim1 MDPS i) = do
   stk <- bump stk
   poke stk =<< metaDependents (metaCallbacks env) v
   pure (False, henv, stk, k)
+exec env henv !_activeThreads !stk !k _ (Prim1 LUNP i) = do
+  v <- peekOff stk i
+  stk <- bump stk
+  -- Dispatch to the metaLiteralUnparse function installed on the
+  -- CCache. It decodes the meta.Term via the proto-term decoder
+  -- and renders it with TermPrinter under an empty PPE. There is
+  -- deliberately no sandbox guard: unlike MDCM/MTYC this is a
+  -- pure rendering of the given value, so sandboxed literal
+  -- providers may call it (the Doc2 provider's formatExpression
+  -- does, for embedded terms).
+  poke stk =<< metaLiteralUnparse (metaCallbacks env) v
+  pure (False, henv, stk, k)
 exec env henv !activeThreads !stk !k _ (Prim1 op i) | op == MEVL || op == MRUN = do
   target <- case op of
     MRUN -> peekOff stk i >>= metaPrepare (metaCallbacks env)

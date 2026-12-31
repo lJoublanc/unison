@@ -125,7 +125,7 @@ Format it to check that everything pretty-prints in a valid way.
 
 ``` unison :added-by-ucm scratch.u
 otherDoc : a -> Doc2
-otherDoc _ = {{ yo }} : Doc2
+otherDoc _ = ({{yo}} : Doc2)
 
 otherTerm : Nat
 otherTerm = 99
@@ -133,13 +133,11 @@ otherTerm = 99
 fulldoc : Doc2
 fulldoc =
   use Nat +
-  {{
-  Heres some text with a soft line break
+  {{Heres some text with a soft line break
   
   hard line break
   
-  Here's a cool **BOLD** __italic__ ~~strikethrough~~ thing with an inline code
-  block `1 + 2`
+  Here's a cool **BOLD** __italic__ ~~strikethrough~~ thing with an inline code block `1 + 2`
   
   Should print with appropriate fences for the contents:
   
@@ -169,7 +167,7 @@ fulldoc =
        
        Inline code:
        
-       `` 1 + 2 ``
+       ``1 Nat.+ 2``
        
        ` "doesn't typecheck" + 1 `
        
@@ -183,20 +181,15 @@ fulldoc =
        
        Video
        
-       {{
-       Special
-         (Embed
-           (Any (Video [MediaSource "test.mp4" None] [("poster", "test.png")])))
-       }}
+       {{Doc2.Special (Doc2.SpecialForm.Embed (Any.Any (Doc2.Video.Video [Doc2.MediaSource.MediaSource "test.mp4" Optional.None] [("poster", "test.png")])))}}
        
        Transclusion/evaluation:
        
-       {{ otherDoc (a -> Word a) }}
+       {{otherDoc (a -> Doc2.Word a)}}
        
        ---
        
-       The following markdown features aren't supported by the Doc format yet,
-       but maybe will someday
+       The following markdown features aren't supported by the Doc format yet, but maybe will someday
        
        > Block quote
        
@@ -220,7 +213,5 @@ fulldoc =
        
        '''
        
-       Inline ` text literal with 1 space of padding ` in the middle of a
-       sentence.
-  }}
+       Inline ` text literal with 1 space of padding ` in the middle of a sentence.}}
 ```

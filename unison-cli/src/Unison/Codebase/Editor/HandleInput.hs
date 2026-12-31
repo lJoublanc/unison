@@ -104,7 +104,7 @@ import Unison.Codebase.Editor.HandleInput.Rename (handleRename)
 import Unison.Codebase.Editor.HandleInput.Run (handleRun)
 import Unison.Codebase.Editor.HandleInput.RuntimeUtils qualified as RuntimeUtils
 import Unison.Codebase.Editor.HandleInput.Share (handleShareDocs, handleShareProjectSearch, handleShareReleaseDetail, handleShareReleases, handleShareRender, handleShareSearch, handleShareSource)
-import Unison.Codebase.Editor.HandleInput.ShowDefinition (handleShowDefinition)
+import Unison.Codebase.Editor.HandleInput.ShowDefinition (computeLiteralFormats, handleShowDefinition, insertLiteralFormats)
 import Unison.Codebase.Editor.HandleInput.Signature (handleSignature)
 import Unison.Codebase.Editor.HandleInput.SyncV2 qualified as SyncV2
 import Unison.Codebase.Editor.HandleInput.TermResolution (resolveMainRef)
@@ -471,9 +471,20 @@ loop e = do
             pf <- lift Cli.getLatestParsedFile
             tf <- lift Cli.getLatestTypecheckedFile
             names <- lift Cli.currentNames
-            let buildPPED uf tf =
+            let buildPPED uf tf = do
                   let names' = (fromMaybe mempty $ (UF.typecheckedToNames <$> tf) <|> (UF.toNames <$> uf)) `Names.shadowing` names
-                   in pure (PPED.makePPED (PPE.hqNamer 10 names') (PPE.suffixifyByHashName names'))
+                      pped = PPED.makePPED (PPE.hqNamer 10 names') (PPE.suffixifyByHashName names')
+                      fileTerms = case tf of
+                        Just tf' -> [tm | (_, _, _, tm, _ty) <- Map.elems (UF.hashTerms tf')]
+                        Nothing -> []
+                  -- Literal formats (marked expansions and legacy
+                  -- Doc2 terms routed through the registered
+                  -- provider) must be precomputed here too, now
+                  -- that the Haskell doc facsimile is gone;
+                  -- otherwise formatting a file rewrites its
+                  -- documents as raw constructor applications.
+                  formats <- liftIO (computeLiteralFormats env names (PPED.suffixifiedPPE pped) fileTerms)
+                  pure (insertLiteralFormats formats pped)
             let formatWidth = 80
             currentPath <- lift $ Cli.getCurrentPath
             implicitSyntax <- lift Cli.implicitSyntaxEnabled

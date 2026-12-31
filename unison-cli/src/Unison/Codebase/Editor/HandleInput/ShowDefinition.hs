@@ -1,6 +1,8 @@
 module Unison.Codebase.Editor.HandleInput.ShowDefinition
   ( handleShowDefinition,
     showDefinitions,
+    computeLiteralFormats,
+    insertLiteralFormats,
     renderToFile,
     renderToFileWith,
     DefinitionPrinters (..),
@@ -31,7 +33,7 @@ import Unison.Builtin.Decls qualified as DD
 import Unison.Cli.Monad (Cli)
 import Unison.Cli.Monad qualified as Cli
 import Unison.ABT qualified as ABT
-import Unison.Cli.LiteralExpansion (runLiteralFormat, runLiteralPatternFormat)
+import Unison.Cli.LiteralExpansion (runLiteralFormat, runLiteralPatternFormat, scanTypedHandlerFor)
 import Unison.Pattern qualified as Pattern
 import Unison.Cli.MonadUtils qualified as Cli
 import Unison.Cli.NamesUtils qualified as Cli
@@ -48,6 +50,7 @@ import Unison.Codebase.Editor.Output
 import Unison.Codebase.SourceMarks qualified as SourceMarks
 import Unison.DataDeclaration (Decl)
 import Unison.HashQualified qualified as HQ
+import Unison.HashQualifiedPrime qualified as HQ'
 import Unison.Name (Name)
 import Unison.Name qualified as Name
 import Unison.NameSegment qualified as NameSegment
@@ -65,6 +68,7 @@ import Unison.Reference qualified as Reference
 import Unison.Referent qualified as Referent
 import Unison.Server.Backend qualified as Backend
 import Unison.Server.NameSearch.FromNames qualified as NameSearch
+import Unison.Runtime.IOSource qualified as IOSource
 import Unison.Symbol (Symbol)
 import Unison.Syntax.DeclPrinter qualified as DeclPrinter
 import Unison.ConstructorReference qualified as GConstructorReference
@@ -77,6 +81,7 @@ import Unison.Syntax.TermPrinter qualified as TermPrinter
 import Unison.Term (Term)
 import Unison.Term qualified as Term
 import Unison.Type (Type)
+import Unison.Type qualified as Type
 import Unison.UnisonFile qualified as UnisonFile
 import Unison.Util.Defns (Defns (..))
 import Unison.Util.Pretty (Pretty)
@@ -165,8 +170,19 @@ handleShowDefinition outputLoc showDefinitionScope originalQuery = do
 -- printer recovers directly), run the marker handler's
 -- @formatExpression@ on the marked expansion and key the
 -- resulting body by canonical marker key for the printer.
-computeLiteralFormats :: Cli.Env -> PPE.PrettyPrintEnv -> [Term Symbol Ann] -> IO (Map.Map Text (Pretty SyntaxText))
-computeLiteralFormats env ppe terms = go Map.empty entries
+--
+-- Legacy routing (Doc migration phase 4, decision D6): maximal
+-- unmarked Doc2-shaped subterms of the shown terms additionally
+-- synthesise formats by running the registered Doc2 provider's
+-- @formatExpression@ on the term itself, using the same
+-- candidate scan as typed expansion. No provider, or an
+-- ambiguous scan, means no legacy entries: such terms print as
+-- raw Doc2 constructor applications (the accepted D6 cost of
+-- removing the Haskell @prettyDoc2@ facsimile).
+computeLiteralFormats :: Cli.Env -> Names.Names -> PPE.PrettyPrintEnv -> [Term Symbol Ann] -> IO (Map.Map Text (Pretty SyntaxText))
+computeLiteralFormats env names ppe terms = do
+  legacyEntries <- legacyDocEntries
+  go Map.empty (termEntries ++ patternEntries ++ legacyEntries)
   where
     termEntries =
       [ (TermPrinter.literalMarkerKey markerTm, handlerRef, Left expansion)
@@ -181,7 +197,70 @@ computeLiteralFormats env ppe terms = go Map.empty entries
           Pattern.Marked _ handlerRef innerPat <- [markedPat],
           handlerRef /= Reference.Builtin "unison"
         ]
-    entries = termEntries ++ patternEntries
+    -- Entries for maximal unmarked Doc2-shaped subterms, found
+    -- through the same candidate scan (against the current
+    -- branch names) that typed expansion uses for bare forms.
+    legacyDocEntries = do
+      scan <- scanTypedHandlerFor env names (Type.ref () IOSource.doc2Ref)
+      pure $ case scan of
+        Right (Just (handlerRef, _declaredTy)) ->
+          [(TermPrinter.literalMarkerKey tm, handlerRef, Left tm) | tm <- legacyDocTerms]
+        _ -> []
+    -- Maximal Doc2-shaped subterms of the shown terms, excluding
+    -- anything inside a marked expansion (already covered by the
+    -- marked entries) and anything nested inside another
+    -- Doc2-shaped subterm (the provider formats those recursively
+    -- itself).
+    legacyDocTerms =
+      [tm | (key, tm) <- Map.toList deduped, not (isStrictSubtermOfCandidate key)]
+      where
+        deduped = Map.fromList [(TermPrinter.literalMarkerKey tm, tm) | tm <- candidates]
+        isStrictSubtermOfCandidate key =
+          any (\otherKey -> key /= otherKey && Set.member key (subtermKeysOf (deduped Map.! otherKey))) candidateKeys
+        candidateKeys = Map.keysSet deduped
+    candidates =
+      [ stripAnnTm tm
+        | shown <- terms,
+          tm <- shown : ABT.subterms shown,
+          isDocShaped tm,
+          TermPrinter.literalMarkerKey tm `Set.notMember` markedExpansionSubtermKeys
+      ]
+    markedExpansionSubtermKeys =
+      Set.fromList
+        [ TermPrinter.literalMarkerKey st
+          | tm <- terms,
+            markerTm <- tm : ABT.subterms tm,
+            Just (_handlerRef, expansion) <- [markerParts markerTm],
+            st <- expansion : ABT.subterms expansion
+        ]
+    subtermKeysOf tm = Set.fromList (TermPrinter.literalMarkerKey <$> ABT.subterms tm)
+    stripAnnTm = \case
+      Term.Ann' t _ -> stripAnnTm t
+      t -> t
+    -- A term is Doc2-shaped when its application head is a
+    -- @syntax.doc*@ builder reference or a Doc2 constructor.
+    isDocShaped tm = case spineHead (stripAnnTm tm) of
+      Term.Ref' r -> lastSegmentTextOf (PPE.termName ppe (Referent.Ref r)) `Set.member` syntaxDocHeads
+      Term.Constructor' (GConstructorReference.ConstructorReference r _) -> r == IOSource.doc2Ref
+      _ -> False
+    spineHead = \case
+      Term.App' f _ -> spineHead f
+      t -> t
+    lastSegmentTextOf hq = case HQ.toName hq of
+      Just n -> NameSegment.toUnescapedText (Name.lastSegment n)
+      Nothing -> ""
+    syntaxDocHeads =
+      Set.fromList
+        [ "docJoin", "docUntitledSection", "docColumn", "docGroup", "docWord",
+          "docBold", "docItalic", "docStrikethrough", "docParagraph",
+          "docEmbedTermLink", "docEmbedTypeLink", "docSource", "docFoldedSource",
+          "docSignature", "docSignatureInline", "docSourceElement",
+          "docEmbedAnnotations", "docEmbedAnnotation", "docEmbedSignatureLink",
+          "docCode", "docCodeBlock", "docVerbatim", "docEval", "docEvalInline",
+          "docExample", "docExampleBlock", "docLink", "docTransclude",
+          "docNamedLink", "docBulletedList", "docNumberedList", "docSection",
+          "docTable", "docBlockquote", "docCallout", "docAside", "docTooltip"
+        ]
     markerParts tm = case tm of
       Term.App' (Term.App' (Term.Ref' (Reference.Builtin "literal.mark")) expansion) (Term.Ref' handlerRef)
         | handlerRef /= Reference.Builtin "unison" -> Just (handlerRef, expansion)
@@ -245,13 +324,17 @@ computeLiteralFormats env ppe terms = go Map.empty entries
 demangleHashes :: PPE.PrettyPrintEnv -> Term Symbol Ann -> Text -> Text
 demangleHashes ppe tm body = List.foldl' step body (derivedRefsOf tm)
   where
-    step acc ref = case PPE.termFQN ppe ref of
-      Nothing -> acc
-      Just name ->
-        let full = "#" <> hashTextOf (Referent.toReference ref)
-            short = Text.take 11 full
-            nameText = Name.toText name
-         in Text.replace short nameText (Text.replace full nameText acc)
+    -- Term references demangle through term names; type links
+    -- (phase 4: the Doc2 provider renders embedded type links by
+    -- hash) through type names.
+    step acc (Left ref) = replaceWith (HQ'.toName <$> PPE.terms ppe ref) (Referent.toReference ref) acc
+    step acc (Right tref) = replaceWith (HQ'.toName <$> PPE.types ppe tref) tref acc
+    replaceWith Nothing _ acc = acc
+    replaceWith (Just name) r acc =
+      let full = "#" <> hashTextOf r
+          short = Text.take 11 full
+          nameText = Name.toText name
+       in Text.replace short nameText (Text.replace full nameText acc)
     hashTextOf r = case Reference.toHash r of
       Just h -> Hash32.toText (Hash32.fromHash h)
       Nothing -> ""
@@ -261,9 +344,11 @@ demangleHashes ppe tm body = List.foldl' step body (derivedRefsOf tm)
         r <- refsOf sub
       ]
     refsOf sub = case sub of
-      Term.Ref' ref@(Reference.DerivedId _) -> [Referent.Ref ref]
+      Term.Ref' ref@(Reference.DerivedId _) -> [Left (Referent.Ref ref)]
       Term.Constructor' cr@(GConstructorReference.ConstructorReference (Reference.DerivedId _) _) ->
-        [Referent.Con cr CT.Data, Referent.Con cr CT.Effect]
+        [Left (Referent.Con cr CT.Data), Left (Referent.Con cr CT.Effect)]
+      Term.TypeLink' ref@(Reference.DerivedId _) -> [Right ref]
+      Term.TermLink' (Referent.Ref ref@(Reference.DerivedId _)) -> [Left (Referent.Ref ref)]
       _ -> []
 
 -- | Convert a handler's @Pretty Text@ result (issue #13) into
@@ -301,7 +386,8 @@ showDefinitions ::
 showDefinitions outputLoc nameInOriginalQuery pped0 terms types misses = do
   Cli.Env {codebase, writeSource} <- ask
   fullEnv <- ask
-  formats <- liftIO (computeLiteralFormats fullEnv (PPED.suffixifiedPPE pped0) (mapMaybe DisplayObject.toMaybe (Map.elems terms)))
+  currentBranch <- Cli.getCurrentBranch0
+  formats <- liftIO (computeLiteralFormats fullEnv (Branch.toNames currentBranch) (PPED.suffixifiedPPE pped0) (mapMaybe DisplayObject.toMaybe (Map.elems terms)))
   let pped = insertLiteralFormats formats pped0
   outputPath <- getOutputPath
   -- Don't clobber a file that isn't Unison code, if a command is given one by mistake.
@@ -489,13 +575,24 @@ renderCodePrettyWith printers nameInOriginalQuery pped terms types excludeNames 
           namedTerms
 
       -- Define a helper that resolves a name like `foo.bar` to its rendered doc at `foo.bar.doc` (if there is one)
+      -- For each of the not-doc terms, e.g. foo.bar, pair with its doc, i.e. foo.bar.doc (if it's there).
+      -- The inline doc prints only when a formatted body was
+      -- precomputed for it (a marked expansion, or a legacy
+      -- Doc2-shaped term routed through the registered provider
+      -- by 'computeLiteralFormats'); without a provider there is
+      -- no Haskell facsimile any more (decision D6).
       lookupDocForName :: HQ.HashQualified Name -> Maybe (Pretty SyntaxText)
       lookupDocForName hqName = do
         name <- HQ.asNameOnly hqName
         (ref, DisplayObject.UserObject docTerm) <-
           Map.lookup (HQ.NameOnly (Name.snoc name NameSegment.docSegment)) docNamedTerms
         guard (printers.inlineDoc ref)
-        TermPrinter.prettyDoc2 pped.suffixifiedPPE docTerm
+        body <- Map.lookup (TermPrinter.literalMarkerKey (stripAnnTm docTerm)) (PPE.literalFormats pped.suffixifiedPPE)
+        pure (Pretty.group (docBrace "{{" <> body <> docBrace "}}"))
+      stripAnnTm = \case
+        Term.Ann' t _ -> stripAnnTm t
+        t -> t
+      docBrace t = Pretty.lit (ST.syntax ST.DocDelimiter (fromString (Text.unpack t)))
 
       -- For each of the not-doc terms, e.g. foo.bar, pair with its doc, i.e. foo.bar.doc (if it's there)
       termsWithMaybeDocs ::
