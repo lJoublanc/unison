@@ -41,8 +41,12 @@ import Data.Set qualified as Set
 import Data.Text qualified as Text
 import Unison.ABT qualified as ABT
 import Unison.Builtin.Decls (pattern TupleTerm')
+import Unison.Builtin.Decls qualified as DD
+import Unison.HashQualified (HashQualified (..))
 import Unison.Name qualified as Name
 import Unison.Names (Names (..))
+import Unison.Names qualified as Names
+import Unison.NamesWithHistory qualified as NamesWH
 import Unison.NameSegment qualified as NameSegment
 import Unison.ConstructorReference (GConstructorReference)
 import Unison.Lexer.Pos (Pos (..))
@@ -53,6 +57,7 @@ import Unison.Pattern (Pattern)
 import Unison.Pattern qualified as Pattern
 import Unison.Reference (Reference)
 import Unison.Reference qualified as Reference
+import Unison.Syntax.HashQualified qualified as HQText
 import Unison.Syntax.Lexer.Token (Token (..))
 import Unison.Syntax.LiteralProto (ProtoABT (..), ProtoF (..), ProtoLit (..), ProtoMatchCase (..), ProtoPat (..), ProtoTerm (..), protoFreeVars, protoPatSplices, protoSplices, protoTermPatSplices)
 import Unison.Syntax.Parser qualified as Parser
@@ -63,6 +68,7 @@ import Unison.Type (Type)
 import Unison.Type qualified as Type
 import Unison.UnisonFile (UnisonFile (..))
 import Unison.UnisonFile qualified as UF
+import Unison.UnisonFile.Names qualified as UFNames
 import Unison.Util.Bytes qualified as Bytes
 import Unison.Util.Pretty qualified as Pretty
 import Unison.Referent qualified as Referent
@@ -150,7 +156,7 @@ expandLiteralsInFile ::
   Text ->
   UnisonFile v Ann ->
   IO (Either ExpansionError (UnisonFile v Ann))
-expandLiteralsInFile penv executor source uf = case uf of
+expandLiteralsInFile penv0 executor source uf = case uf of
   UnisonFileId fn ds es terms watches -> do
     termsResult <- goTerms (Map.toList terms) Map.empty
     case termsResult of
@@ -161,6 +167,14 @@ expandLiteralsInFile penv executor source uf = case uf of
           Left err -> Left err
           Right watches' -> Right (UnisonFileId fn ds es terms' watches')
   where
+    -- Reference splices (and segment terms mentioning file-local
+    -- types) resolve against the client names shadowed by this
+    -- file's own type declarations, mirroring the CLI executor's
+    -- name lookups; segment terms otherwise see the codebase names
+    -- snapshot the file was parsed with.
+    penv = case penv0 of
+      Parser.ParsingEnv un tn _ns mns iq lntp aisa ->
+        Parser.ParsingEnv un tn (Names.shadowing (UFNames.toNames uf) penv0.names) mns iq lntp aisa
     -- Signatures of annotated definitions in this file, keyed by the
     -- name as written, for expected-type propagation (issue #1).
     fileSigEnv =
@@ -497,6 +511,13 @@ expandLiteralsInTerm penv executor source rootExpected typeEnv tm = do
         mfty <- synthType env f
         pure (mfty >>= arrowCodomain)
       _ -> pure Nothing
+    -- Splice segments are parsed in one of three modes inferred
+    -- from the segment's expected type (see 'spliceMode'):
+    -- a @literal.BlockTerm a@ head parses a multi-statement block
+    -- and annotates with @a@; @Link.Term@/@Link.Type@ resolve the
+    -- segment text as a name in the client context and build a
+    -- term/type-link term; every other expected type parses an
+    -- ordinary term. @literal.Segment@ itself stays @(Nat, Nat)@.
     parseSplices ::
       Ann -> Text -> Text -> [((Int, Int), Type v ())] -> IO (Either ExpansionError [(v, Term v Ann)])
     parseSplices ann headName body splices = go [] (List.nub splices)
@@ -505,21 +526,89 @@ expandLiteralsInTerm penv executor source rootExpected typeEnv tm = do
         go acc [] = pure (Right (reverse acc))
         go acc (((start, end), expectedTy) : rest) = do
           let segmentText = Text.take (end - start) (Text.drop start body)
-          parseResult <- Parsers.parseTerm (Text.unpack segmentText) penv
-          case parseResult of
-            Left perr ->
-              pure . Left $
-                segmentErr ann headName body (start, end) $
-                  formDescription headName
-                    <> ": could not parse spliced segment ["
-                    <> tshow start <> ", " <> tshow end <> ") `"
-                    <> segmentText <> "`: " <> tshow perr
-            Right parsed -> do
-              expandedResult <- expandLiteralsInTerm penv executor segmentText (Just (typeWithAnn expectedTy ann)) typeEnv parsed
+          spliceResult <- parseOneSplice ann headName body segmentText (start, end) expectedTy
+          case spliceResult of
+            Left err -> pure (Left err)
+            Right replacement -> go ((placeholderVar start end, replacement) : acc) rest
+        parseOneSplice :: Ann -> Text -> Text -> Text -> (Int, Int) -> Type v () -> IO (Either ExpansionError (Term v Ann))
+        parseOneSplice ann headName body segmentText (start, end) expectedTy = case spliceMode penv expectedTy of
+          RefTermSpliceMode -> pure (resolveRefSegment True ann headName body segmentText (start, end) expectedTy)
+          RefTypeSpliceMode -> pure (resolveRefSegment False ann headName body segmentText (start, end) expectedTy)
+          BlockSpliceMode innerTy -> do
+            -- Parse the segment as a @do@ block (indenting every
+            -- line so the segment's relative layout is preserved)
+            -- and strip the delay wrapper, matching the existing
+            -- @block'@-plus-delay parse of @eval@ fences in the
+            -- built-in Doc parser.
+            let wrapped = "do\n  " <> Text.intercalate "\n  " (Text.splitOn "\n" segmentText)
+            parseResult <- Parsers.parseTerm (Text.unpack wrapped) penv
+            case parseResult of
+              Left perr ->
+                pure . Left $
+                  segmentErr ann headName body (start, end) $
+                    formDescription headName
+                      <> ": could not parse spliced block segment ["
+                      <> tshow start <> ", " <> tshow end <> ") `" 
+                      <> segmentText <> "`: " <> tshow perr
+              Right parsed -> expandAndAnnotate wrapped innerTy innerTy (stripDelay parsed)
+          OrdinarySpliceMode -> do
+            parseResult <- Parsers.parseTerm (Text.unpack segmentText) penv
+            case parseResult of
+              Left perr ->
+                pure . Left $
+                  segmentErr ann headName body (start, end) $
+                    formDescription headName
+                      <> ": could not parse spliced segment ["
+                      <> tshow start <> ", " <> tshow end <> ") `" 
+                      <> segmentText <> "`: " <> tshow perr
+              Right parsed -> expandAndAnnotate segmentText expectedTy expectedTy parsed
+          where
+            expandAndAnnotate :: Text -> Type v () -> Type v () -> Term v Ann -> IO (Either ExpansionError (Term v Ann))
+            expandAndAnnotate sourceText expectedForExpansion annTy parsed = do
+              expandedResult <- expandLiteralsInTerm penv executor sourceText (Just (typeWithAnn expectedForExpansion ann)) typeEnv parsed
               case expandedResult of
                 Left err -> pure (Left err)
-                Right expanded ->
-                  go ((placeholderVar start end, Term.ann ann expanded (typeWithAnn expectedTy ann)) : acc) rest
+                Right expanded -> pure (Right (annotateSplice ann annTy expanded))
+            resolveRefSegment :: Bool -> Ann -> Text -> Text -> Text -> (Int, Int) -> Type v () -> Either ExpansionError (Term v Ann)
+            resolveRefSegment isTerm ann headName body segmentText (start, end) expectedTy =
+              let kindName = if isTerm then "Link.Term" else "Link.Type"
+                  segErr msg = segmentErr ann headName body (start, end) msg
+                  rangeText = "[" <> tshow start <> ", " <> tshow end <> ")"
+                  trimmed = Text.strip segmentText
+                  unresolvedErr :: [a] -> ExpansionError
+                  unresolvedErr refs =
+                    segErr $
+                      formDescription headName
+                        <> ": could not resolve reference segment "
+                        <> rangeText <> " `" <> trimmed <> "` as " <> kindName <> ": "
+                        <> if null refs then "unknown name" else "ambiguous name (" <> tshow (length refs) <> " candidates)"
+               in case HQText.parseText trimmed of
+                    Nothing ->
+                      Left $
+                        segErr $
+                          formDescription headName
+                            <> ": could not parse reference segment "
+                            <> rangeText <> " `" <> segmentText <> "` as " <> kindName
+                    Just hq ->
+                      if isTerm
+                        then case Set.toList (resolveTermLinks hq) of
+                          [one] -> Right (annotateSplice ann expectedTy (Term.termLink ann one))
+                          refs -> Left (unresolvedErr refs)
+                        else case Set.toList (resolveTypeLinks hq) of
+                          [one] -> Right (annotateSplice ann expectedTy (Term.typeLink ann one))
+                          refs -> Left (unresolvedErr refs)
+            resolveTermLinks :: HashQualified Name.Name -> Set.Set Referent.Referent
+            resolveTermLinks hq = NamesWH.lookupHQTerm NamesWH.IncludeSuffixes hq penv.names
+            resolveTypeLinks :: HashQualified Name.Name -> Set.Set Reference
+            resolveTypeLinks hq = case hq of
+              NameOnly name -> case penv.maybeNamespace of
+                Just ns ->
+                  let localRefs = NamesWH.lookupHQType NamesWH.ExactName (NameOnly (Name.joinDot ns name)) penv.localNamespacePrefixedTypesAndConstructors
+                   in if Set.null localRefs
+                        then NamesWH.lookupHQType NamesWH.IncludeSuffixes hq penv.names
+                        else localRefs
+                Nothing -> NamesWH.lookupHQType NamesWH.IncludeSuffixes hq penv.names
+              _ -> NamesWH.lookupHQType NamesWH.IncludeSuffixes hq penv.names
     expandLiteralFormPattern :: Ann -> Text -> Text -> IO (Either ExpansionError (Pattern Ann, [v]))
     expandLiteralFormPattern ann headName body
       | Text.null headName =
@@ -1052,6 +1141,85 @@ listElemType :: (Var v) => Type v Ann -> Maybe (Type v Ann)
 listElemType ty = case stripSelectionType ty of
   Type.Apps' (Type.Ref' r) [a] | r == Type.listRef -> Just a
   _ -> Nothing
+
+-- | The parse mode of a splice segment, inferred from its
+-- expected type (Doc-to-literal migration, phases 1-2): a
+-- @literal.BlockTerm a@ head parses a block segment and annotates
+-- with @a@, @Link.Term@/@Link.Type@ heads resolve a reference, and
+-- every other expected type parses an ordinary term. This needs
+-- no change to @literal.Segment@, which stays @(Nat, Nat)@.
+data SpliceMode v
+  = OrdinarySpliceMode
+  | BlockSpliceMode (Type v ())
+  | RefTermSpliceMode
+  | RefTypeSpliceMode
+
+spliceMode :: (Var v) => Parser.ParsingEnv IO -> Type v () -> SpliceMode v
+spliceMode penv expectedTy = case stripSpliceType expectedTy of
+  Type.Apps' (Type.Ref' r) [arg] | isBlockTermRef penv r -> BlockSpliceMode arg
+  Type.Ref' r | isBlockTermRef penv r -> BlockSpliceMode (DD.unitType ())
+  Type.Ref' r | r == Type.termLinkRef -> RefTermSpliceMode
+  Type.Ref' r | r == Type.typeLinkRef -> RefTypeSpliceMode
+  _ -> OrdinarySpliceMode
+
+-- | 'stripSelectionType' generalised over the annotation type,
+-- for splice expected types (ann @()@ at decode time).
+stripSpliceType :: (Var v) => Type v a -> Type v a
+stripSpliceType ty = case Type.unForalls ty of
+  Just (_vs, body) -> stripSpliceType body
+  Nothing -> case ty of
+    Type.Ann' body _ -> stripSpliceType body
+    _ -> case Type.stripEffect ty of
+      ([], _) -> ty
+      (_, t) -> stripSpliceType t
+
+-- | Whether a type reference is the @literal.BlockTerm@ marker:
+-- either the builtin reference a provider can construct by name,
+-- or any type in the client names whose last two segments are
+-- @literal.BlockTerm@ (for example a definition in a provider
+-- library installed in the codebase).
+isBlockTermRef :: Parser.ParsingEnv IO -> Reference -> Bool
+isBlockTermRef penv r
+  | r == Reference.Builtin "literal.BlockTerm" = True
+  | otherwise =
+      any isLiteralBlockTermName
+        [n | (n, r2) <- Relation.toList penv.names.types, r2 == r]
+  where
+    isLiteralBlockTermName n = case toList (Name.reverseSegments n) of
+      seg1 : seg2 : _ ->
+        NameSegment.toUnescapedText seg1 == "BlockTerm"
+          && NameSegment.toUnescapedText seg2 == "literal"
+      _ -> False
+
+-- | Whether an expected splice type is unconstrained (a forall
+-- head or a bare type variable, as a provider declares for
+-- eval-style terms): such a splice is left unannotated, because
+-- annotating with a forall type makes the typechecker treat the
+-- bound variable as rigid (phase 1 spike: a segment @42@
+-- annotated @forall a. a@ fails with a Nat-versus-@a@ mismatch),
+-- while the surrounding proto-expansion constrains the segment
+-- during ordinary final-expansion typechecking.
+isUnconstrainedSpliceType :: (Var v) => Type v a -> Bool
+isUnconstrainedSpliceType ty = go ty
+  where
+    go t = case Type.unForalls t of
+      Just _ -> True
+      Nothing -> case t of
+        Type.Ann' body _ -> go body
+        Type.Var' _ -> True
+        _ -> case Type.stripEffect t of
+          ([], _) -> False
+          (_, body) -> go body
+
+annotateSplice :: (Var v) => Ann -> Type v () -> Term v Ann -> Term v Ann
+annotateSplice ann ty tm
+  | isUnconstrainedSpliceType ty = tm
+  | otherwise = Term.ann ann tm (typeWithAnn ty ann)
+
+stripDelay :: (Var v) => Term v Ann -> Term v Ann
+stripDelay tm = case tm of
+  Term.Delay' body -> body
+  _ -> tm
 
 -- | Convert a one-based line/column position to a code-point index
 -- into the source text, if it is in bounds.
