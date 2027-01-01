@@ -37,6 +37,7 @@ foo n =
   foo : Nat -> Nat
   foo n =
     use Nat +
+    _ : Doc2
     _ = {{do the thing}}
     n + 1
 ```
@@ -526,10 +527,13 @@ But note it's not obvious how display should best be handling this.  At the mome
       foo : Nat -> Nat
       foo n =
         use Nat +
+        _ : Doc2
         _ =
-          docUntitledSection
-            [ docParagraph
-                [docWord "do", docWord "the", docWord "thing"]
-            ]
+          literal.mark
+            (docUntitledSection
+              [ docParagraph
+                  [docWord "do", docWord "the", docWord "thing"]
+              ])
+            provider
         n + 1 ▶ bar
 ```

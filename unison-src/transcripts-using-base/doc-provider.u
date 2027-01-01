@@ -837,6 +837,22 @@ docpBlockFreshTy =
     (meta.ABT.Tm (meta.TypeF.Forall
       (meta.Term.Term docpEmptyFrees (meta.ABT.Abs (meta.Name.Name "a") blockTy))))
 
+-- The example marker (phase 6): a @literal.ExampleTerm a@
+-- expected type tells the compiler splice pass to build the
+-- whole @syntax.docExample@ leaf for the segment, abstracting
+-- the example term's application arguments' free variables
+-- into a lambda and supplying their count, exactly as the
+-- built-in Doc parser did. The provider cannot know that
+-- count here (it has no client name resolution), so it claims
+-- the leaf itself as the splice.
+docpExampleTy : meta.Term meta.TypeF
+docpExampleTy =
+  varTy = meta.Term.Term docpEmptyFrees (meta.ABT.Var (meta.Name.Name "a"))
+  exampleTy = meta.Term.Term docpEmptyFrees (meta.ABT.Tm (meta.TypeF.App (docpRefTy "literal.ExampleTerm") varTy))
+  meta.Term.Term docpEmptyFrees
+    (meta.ABT.Tm (meta.TypeF.Forall
+      (meta.Term.Term docpEmptyFrees (meta.ABT.Abs (meta.Name.Name "a") exampleTy))))
+
 docpSpliceProto : Nat -> Nat -> meta.Term meta.TypeF -> meta.Term meta.TermF
 docpSpliceProto start end expected =
   $unison{{ $spliced{{meta.literal.Segment.literal.Segment start end, expected}} }}
@@ -891,9 +907,6 @@ docpEvalInlineProto d = $unison{{ syntax.docEvalInline {{d}} }}
 
 docpEvalProto : meta.Term meta.TermF -> meta.Term meta.TermF
 docpEvalProto d = $unison{{ syntax.docEval {{d}} }}
-
-docpExampleProto : meta.Term meta.TermF -> meta.Term meta.TermF
-docpExampleProto d = $unison{{ syntax.docExample 0 {{d}} }}
 
 docpExampleBlockProto : meta.Term meta.TermF -> meta.Term meta.TermF
 docpExampleBlockProto d = $unison{{ syntax.docExampleBlock 0 {{d}} }}
@@ -951,8 +964,19 @@ docpEmbedSignatureLinkProto d = $unison{{ syntax.docEmbedSignatureLink {{d}} }}
 docpAttempt : '{Parse DocErr} a ->{Parse DocErr} (Optional a)
 docpAttempt p =
   match Parse.try! (Parse.atomic p) with
-    builtin.Either.Left _ -> None
     builtin.Either.Right a -> Some a
+    builtin.Either.Left err ->
+      -- An unterminated emphasis is a committed failure (phase
+      -- 6, deviation 1d): re-raise it through every attempt
+      -- instead of falling back to ordinary words. Other
+      -- failures (no opening run, a space after the run) are
+      -- soft and fall through to the next alternative.
+      match err with
+        Parse.Error.UserDefined (DocErr _start _end msg) ->
+          if msg == "unterminated emphasis"
+            then Parse.fail err
+            else None
+        _ -> None
 
 docpFailAt : Nat -> Text ->{Parse DocErr} x
 docpFailAt at msg =
@@ -1382,17 +1406,17 @@ docpTranscludeLeaf ctx =
     None -> docpFailAt start "unterminated transclusion"
     Some segEnd -> docpTranscludeFinish ctx start segStart segEnd
 
--- Inline examples ``term``: a term splice with a fresh-variable
--- expected type, wrapped as docExample 0 (delayed). (The built-in
--- parser abstracts application arguments' free variables into a
--- lambda; a splice cannot, so examples mentioning unbound
--- variables fail typechecking here -- see the phase 3 report.)
+-- Inline examples ``term``: a @literal.ExampleTerm@ splice.
+-- The compiler builds the whole @syntax.docExample@ leaf,
+-- abstracting the term's application arguments' free
+-- variables into a lambda under the delay and counting them,
+-- as the built-in parser did (phase 6, deviation 1b).
 
 docpExampleFinish : DocCtx -> Nat -> Nat -> Text ->{Parse DocErr} (meta.Term meta.TermF)
 docpExampleFinish ctx segStart segEnd ticksText =
   docpSkipN (Nat.drop segEnd segStart)
   Parse.text! ticksText
-  docpExampleProto (docpDelayProto (docpSpliceProto segStart segEnd docpFreshTy))
+  docpSpliceProto segStart segEnd docpExampleTy
 
 docpExampleRestSome : DocCtx -> Nat -> Nat -> Text ->{Parse DocErr} (meta.Term meta.TermF)
 docpExampleRestSome ctx segStart segEnd ticksText =
@@ -1780,22 +1804,39 @@ docpLeafVerbatim ctx stops =
     None -> docpLeafKeyed ctx stops
 
 docpLeafStrike : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
+-- Emphasis alternatives are skipped at a stop string: inside
+-- an emphasis, the closing run is a stop, and a speculative
+-- attempt starting there must fail soft (so the outer emphasis
+-- closes) rather than opening a fresh emphasis whose
+-- unterminated failure would otherwise be committed.
 docpLeafStrike ctx stops =
-  match docpAttempt (do docpEmphasis ctx stops ?~ docpStrikethroughProto) with
-    Some x -> x
-    None -> docpLeafVerbatim ctx stops
+  atStop = docpStartsWithAny stops
+  if atStop
+    then docpLeafVerbatim ctx stops
+    else
+      match docpAttempt (do docpEmphasis ctx stops ?~ docpStrikethroughProto) with
+        Some x -> x
+        None -> docpLeafVerbatim ctx stops
 
 docpLeafItalic : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
 docpLeafItalic ctx stops =
-  match docpAttempt (do docpEmphasis ctx stops ?_ docpItalicProto) with
-    Some x -> x
-    None -> docpLeafStrike ctx stops
+  atStop = docpStartsWithAny stops
+  if atStop
+    then docpLeafStrike ctx stops
+    else
+      match docpAttempt (do docpEmphasis ctx stops ?_ docpItalicProto) with
+        Some x -> x
+        None -> docpLeafStrike ctx stops
 
 docpLeafBold : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
 docpLeafBold ctx stops =
-  match docpAttempt (do docpEmphasis ctx stops ?* docpBoldProto) with
-    Some x -> x
-    None -> docpLeafItalic ctx stops
+  atStop = docpStartsWithAny stops
+  if atStop
+    then docpLeafItalic ctx stops
+    else
+      match docpAttempt (do docpEmphasis ctx stops ?* docpBoldProto) with
+        Some x -> x
+        None -> docpLeafItalic ctx stops
 
 docpLeafTransclude : DocCtx -> [Text] ->{Parse DocErr} (meta.Term meta.TermF)
 docpLeafTransclude ctx stops =

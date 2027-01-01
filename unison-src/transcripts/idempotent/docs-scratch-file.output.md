@@ -3,6 +3,16 @@
 `docs` shows the type signature (or the heading of a type) and then the documentation, so you can preview the docs
 while you are still writing them.
 
+``` ucm :hide
+scratch/main> builtins.mergeio lib.builtins
+
+scratch/main> builtins.mergeio
+
+scratch/main> load unison-src/transcripts-using-base/doc-provider.u
+
+scratch/main> add
+```
+
 ``` unison :hide
 {{ Adds one to a number. }}
 inc : Nat -> Nat
@@ -20,8 +30,8 @@ scratch/main> load
   + type Pair a b
 
   + inc      : Nat -> Nat
-  + inc.doc  : Doc
-  + Pair.doc : Doc
+  + inc.doc  : Doc2
+  + Pair.doc : Doc2
 
   Run `update` to apply these changes to your codebase.
 

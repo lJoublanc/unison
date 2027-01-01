@@ -61,6 +61,7 @@ Numbered lists can be nested as well, and combined with bulleted lists:
 
 }}
 
+evaluation : Doc2
 evaluation = {{
 
 ## Evaluation 
@@ -94,6 +95,7 @@ cube x = x * x * x
 
 sqr x = x Nat.* x
 
+includingSource : Doc2
 includingSource = {{
 
 # Including Unison source code

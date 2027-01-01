@@ -1,6 +1,6 @@
 cabal-version: 1.12
 
--- This file has been generated from package.yaml by hpack version 0.38.1.
+-- This file has been generated from package.yaml by hpack version 0.39.6.
 --
 -- see: https://github.com/sol/hpack
 
@@ -27,8 +27,6 @@ library
       Unison.Syntax.Name
       Unison.Syntax.NameSegment
       Unison.Syntax.Parser
-      Unison.Syntax.Parser.Doc
-      Unison.Syntax.Parser.Doc.Data
       Unison.Syntax.Pattern
       Unison.Syntax.ReservedWords
       Unison.Syntax.ShortHash
@@ -72,8 +70,6 @@ library
     , bytes
     , containers
     , crypton
-    , deriving-compat
-    , extra
     , free
     , lens
     , megaparsec
@@ -93,7 +89,6 @@ test-suite syntax-tests
   main-is: Main.hs
   other-modules:
       Unison.Test.AnnotationSites
-      Unison.Test.Doc
       Unison.Test.NamespaceNames
       Unison.Test.Unison
   hs-source-dirs:
@@ -133,12 +128,9 @@ test-suite syntax-tests
       base
     , code-page
     , easytest
-    , free
     , megaparsec
     , text
-    , unison-core1
     , unison-prelude
     , unison-syntax
     , unison-util-bytes
-    , unison-util-recursion
   default-language: Haskell2010

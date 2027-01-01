@@ -7,8 +7,8 @@ module Unison.Syntax.TermParser
     desugarUnisonPatternTemplate,
     parsePattern,
     binding,
+    bareForm,
     blockTerm,
-    doc2Block,
     literalFormVarName,
     imports,
     lam,
@@ -18,16 +18,13 @@ module Unison.Syntax.TermParser
   )
 where
 
-import Control.Comonad.Trans.Cofree (CofreeF ((:<)))
 import Control.Lens (_2)
 import Control.Monad.Reader (asks, local)
 import Control.Monad.Trans.Writer
-import Data.Bitraversable (bitraverse)
 import Data.Char qualified as Char
 import Data.Foldable (foldrM)
 import Data.Foldable qualified as Foldable
 import Data.List qualified as List
-import Data.List.Extra qualified as List.Extra
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.List.NonEmpty qualified as NonEmpty
 import Data.Map.Strict qualified as Map
@@ -35,7 +32,6 @@ import Data.Maybe qualified as Maybe
 import Data.Set qualified as Set
 import Data.Text qualified as Text
 import Text.Megaparsec qualified as P
-import U.Codebase.Reference (ReferenceType (..))
 import U.Core.ABT qualified as ABT
 import Unison.ABT qualified as ABT
 import Unison.Builtin.Decls qualified as DD
@@ -65,7 +61,6 @@ import Unison.Syntax.Name qualified as Name (parseText, toText, toVar, unsafePar
 import Unison.Syntax.NameSegment qualified as NameSegment
 import Unison.Syntax.Parser hiding (seq)
 import Unison.Syntax.Parser qualified as Parser
-import Unison.Syntax.Parser.Doc.Data qualified as Doc
 import Unison.Syntax.Pattern qualified as Syntax.Pattern
 import Unison.Syntax.Precedence (operatorPrecedence)
 import Unison.Syntax.TypeParser qualified as TypeParser
@@ -76,7 +71,6 @@ import Unison.Type qualified as Type
 import Unison.Typechecker.Components qualified as Components
 import Unison.Util.Bytes qualified as Bytes
 import Unison.Util.Map qualified as Map
-import Unison.Util.Recursion
 import Unison.Var (Var)
 import Unison.Var qualified as Var
 import Prelude hiding (and, or, seq, unzip)
@@ -313,8 +307,8 @@ parsePattern =
           -- body from the source span and selects a handler by the
           -- scrutinee type, or rejects the form if none applies
           do
-            tok <- doc
-            pure (Syntax.Pattern.LiteralForm (ann tok) "" ""),
+            tok <- bareLiteral
+            pure (Syntax.Pattern.LiteralForm (ann tok) "" (Text.pack (L.payload tok))),
           -- true or false or 5 or "text" or ?c
           pLiteral,
           -- _
@@ -863,7 +857,7 @@ termLeafNoProjection =
       (snd <$> delayBlock),
       bang,
       literalFormTerm,
-      doc2Block <&> \(spanAnn, trm) -> trm {ABT.annotation = ABT.annotation trm <> spanAnn}
+      bareForm <&> \(spanAnn, trm) -> trm {ABT.annotation = ABT.annotation trm <> spanAnn}
     ]
 
 -- | Meta-program quasiquote @[| e |]@ — desugars to runtime code that
@@ -1631,201 +1625,21 @@ literalFormTerm = P.label "generalized literal" do
     Term.apps' (Term.var a (Var.nameds literalFormVarName :: v))
       [Term.text a (Text.pack headName), Term.text a (Text.pack body)]
 
--- | Gives a parser an explicit stream to parse, so that it consumes nothing from the original stream when it runs.
---
---   This is used inside the `Doc` -> `Term` conversion, where we have chunks of Unison code embedded that need to be
---   parsed. It’s a consequence of parsing Doc in the midst of the Unison lexer.
-subParse :: (Ord v, Monad m) => P v m a -> [L.Token L.Lexeme] -> P v m a
-subParse p toks = do
-  orig <- P.getInput
-  P.setInput $ Input toks
-  result <- p <* P.eof
-  P.setInput orig
-  pure result
-
--- | Syntax for documentation v2 blocks, which are surrounded by @{{@ @}}@.
--- The lexer does most of the heavy lifting so there's not a lot for
--- the parser to do. For instance, in
---
--- > {{
--- > Hi there!
--- >
--- > goodbye.
--- > }}
---
--- the lexer will produce:
---
--- > [ Doc
--- >   ( DocUntitledSection
--- >     (DocParagraph (DocWord "Hi" :| [DocWord "there!"]))
--- >     (DocParagraph (DocWord "goodbye" :| []))
--- >   )
--- > ]
---
--- The parser will parse this into the Unison expression:
---
--- > syntax.docUntitledSection [
--- >   syntax.docParagraph [syntax.docWord "Hi", syntax.docWord "there!"],
--- >   syntax.docParagraph [syntax.docWord "goodbye"]
--- > ]
---
--- Where @syntax.doc{Paragraph, UntitledSection,...}@ are all ordinary term
--- variables that will be looked up in the environment like anything else. This
--- means that the documentation syntax can have its meaning changed by
--- overriding what functions the names @syntax.doc*@ correspond to.
-doc2Block :: forall m v. (Monad m, Var v) => P v m (Ann {- Annotation for the whole spanning block -}, Term v Ann)
-doc2Block = do
-  L.Token docContents startDoc endDoc <- doc
-  let docAnn = Ann startDoc endDoc
-  (docAnn,) . docUntitledSection (gann docAnn) <$> traverse foldTop docContents
-  where
-    foldTop = cataM \(a :< top) -> docTop a =<< bitraverse (cataM \(a :< leaf) -> docLeaf a leaf) pure top
-
-    gann :: (Annotated a) => a -> Ann
-    gann = Ann.GeneratedFrom . ann
-
-    addDelay :: Term v Ann -> Term v Ann
-    addDelay tm = Term.delay (Ann.clearSourceRole (ann tm)) tm
-
-    f :: (Annotated a) => a -> String -> Term v Ann
-    f a = Term.var (gann a) . Var.nameds . ("syntax.doc" <>)
-
-    docUntitledSection :: Ann -> Doc.UntitledSection (Term v Ann) -> Term v Ann
-    docUntitledSection ann (Doc.UntitledSection tops) =
-      Term.app ann (f ann "UntitledSection") $ Term.list (gann tops) tops
-
-    docTop :: Ann -> Doc.Top [L.Token L.Lexeme] (Term v Ann) (Term v Ann) -> TermP v m
-    docTop d = \case
-      Doc.Section title body -> pure $ Term.apps' (f d "Section") [docParagraph d title, Term.list (gann body) body]
-      Doc.Eval code ->
-        let inner = do
-              (_openAnn, ann, tm) <- (block' False False "syntax.docEval" (pure $ pure ()) $ Ann.External <$ P.eof)
-              pure (ann, tm)
-         in Term.app (gann d) (f d "Eval") . addDelay . snd
-              <$> subParse inner code
-      Doc.ExampleBlock code ->
-        let inner = do
-              (_openAnn, ann, tm) <- (block' False True "syntax.docExampleBlock" (pure $ pure ()) $ Ann.External <$ P.eof)
-              pure (ann, tm)
-         in Term.apps' (f d "ExampleBlock") . (Term.nat (gann d) 0 :) . pure . addDelay . snd
-              <$> subParse inner code
-      Doc.CodeBlock label body ->
-        pure $
-          Term.apps'
-            (f d "CodeBlock")
-            [Term.text d $ Text.pack label, Term.text d $ Text.pack body]
-      Doc.List' list -> pure $ docList d list
-      Doc.Paragraph' para -> pure $ docParagraph d para
-
-    docParagraph d leaves = Term.app (gann d) (f d "Paragraph") . Term.list d $ toList leaves
-
-    docList :: Ann -> Doc.List (Term v Ann) -> Term v Ann
-    docList d = \case
-      Doc.BulletedList items ->
-        Term.app (gann d) (f d "BulletedList") . Term.list (gann d) . toList $ docColumn d <$> items
-      Doc.NumberedList items@((n, _) :| _) ->
-        Term.apps'
-          (f d "NumberedList")
-          [Term.nat (ann d) $ n, Term.list (gann d) . toList $ docColumn d . snd <$> items]
-
-    docColumn :: Ann -> Doc.Column (Term v Ann) -> Term v Ann
-    docColumn d (Doc.Column para sublist) =
-      Term.app (gann d) (f d "Column") . Term.list (gann d) $ docParagraph d para : toList (docList d <$> sublist)
-
-    docLeaf :: Ann -> Doc.Leaf (L.Token (ReferenceType, HQ'.HashQualified Name)) [L.Token L.Lexeme] (Term v Ann) -> TermP v m
-    docLeaf d = \case
-      Doc.Link link -> Term.app (gann d) (f d "Link") <$> docEmbedLink d link
-      Doc.NamedLink para group -> pure $ Term.apps' (f d "NamedLink") [docParagraph d para, docGroup d group]
-      Doc.Example code -> do
-        trm <- subParse term code
-        pure . Term.apps' (f d "Example") $ case trm of
-          tm@(Term.Apps' _ xs) ->
-            let fvs = List.Extra.nubOrd $ concatMap (toList . Term.freeVars) xs
-                n = Term.nat (Ann.clearSourceRole (ann tm)) (fromIntegral (length fvs))
-                lam = addDelay $ Term.lam' (Ann.clearSourceRole (ann tm)) ((mempty,) <$> fvs) tm
-             in [n, lam]
-          tm -> [Term.nat (Ann.clearSourceRole (ann tm)) 0, addDelay tm]
-      Doc.Transclude' trans -> docTransclude d trans
-      Doc.Bold para -> pure . Term.app (gann d) (f d "Bold") $ docParagraph d para
-      Doc.Italic para -> pure . Term.app (gann d) (f d "Italic") $ docParagraph d para
-      Doc.Strikethrough para -> pure . Term.app (gann d) (f d "Strikethrough") $ docParagraph d para
-      Doc.Verbatim leaf -> pure . Term.app (gann d) (f d "Verbatim") $ docWord d leaf
-      Doc.Code leaf -> pure . Term.app (gann d) (f d "Code") $ docWord d leaf
-      Doc.Source elems ->
-        Term.app (gann d) (f d "Source") . Term.list d . toList <$> traverse (docSourceElement d) elems
-      Doc.FoldedSource elems ->
-        Term.app (gann d) (f d "FoldedSource") . Term.list d . toList <$> traverse (docSourceElement d) elems
-      Doc.EvalInline code -> Term.app (gann d) (f d "EvalInline") . addDelay <$> subParse term code
-      Doc.Signature links ->
-        Term.app (gann d) (f d "Signature") . Term.list d . toList <$> traverse (docEmbedSignatureLink d) links
-      Doc.SignatureInline link -> Term.app (gann d) (f d "SignatureInline") <$> docEmbedSignatureLink d link
-      Doc.Word' word -> pure $ docWord d word
-      Doc.Group' group -> pure $ docGroup d group
-
-    docEmbedLink :: Ann -> Doc.EmbedLink (L.Token (ReferenceType, HQ'.HashQualified Name)) -> TermP v m
-    docEmbedLink d (Doc.EmbedLink (L.Token (level, ident) start end)) = case level of
-      RtType ->
-        Term.app (gann d) (f d "EmbedTypeLink") . Term.typeLink (ann d) . L.payload
-          <$> findUniqueType (L.Token (HQ'.toHQ ident) start end)
-      RtTerm ->
-        Term.app (gann d) (f d "EmbedTermLink") . addDelay <$> resolveHashQualified (L.Token (HQ'.toHQ ident) start end)
-
-    docTransclude :: Ann -> Doc.Transclude [L.Token L.Lexeme] -> TermP v m
-    docTransclude d (Doc.Transclude code) = Term.app (gann d) (f d "Transclude") <$> subParse term code
-
-    docSourceElement ::
-      Ann ->
-      Doc.SourceElement (L.Token (ReferenceType, HQ'.HashQualified Name)) (Doc.Transclude [L.Token L.Lexeme]) ->
-      TermP v m
-    docSourceElement d (Doc.SourceElement link anns) = do
-      link' <- docEmbedLink d link
-      anns' <- traverse (docEmbedAnnotation d) anns
-      pure $ Term.apps' (f d "SourceElement") [link', Term.list d anns']
-
-    docEmbedSignatureLink ::
-      Ann -> Doc.EmbedSignatureLink (L.Token (ReferenceType, HQ'.HashQualified Name)) -> TermP v m
-    docEmbedSignatureLink d (Doc.EmbedSignatureLink (L.Token (level, ident) start end)) = case level of
-      RtType -> P.customFailure . TypeNotAllowed $ L.Token (HQ'.toHQ ident) start end
-      RtTerm ->
-        Term.app (gann d) (f d "EmbedSignatureLink") . addDelay
-          <$> resolveHashQualified (L.Token (HQ'.toHQ ident) start end)
-
-    docEmbedAnnotation ::
-      Ann ->
-      Doc.EmbedAnnotation (L.Token (ReferenceType, HQ'.HashQualified Name)) (Doc.Transclude [L.Token L.Lexeme]) ->
-      TermP v m
-    docEmbedAnnotation d (Doc.EmbedAnnotation a) =
-      -- This is the only place I’m not sure we’re doing the right thing. In the lexer, this can be an identifier or a
-      -- DocLeaf, but here it could be either /text/ or a Doc element. And I don’t think there’s any way the lexemes
-      -- produced for an identifier and the lexemes consumed for text line up. So, I think this is a bugfix I can’t
-      -- avoid.
-      Term.app (gann d) (f d "EmbedAnnotation")
-        <$> either
-          ( \(L.Token (level, ident) start end) -> case level of
-              RtType -> P.customFailure . TypeNotAllowed $ L.Token (HQ'.toHQ ident) start end
-              RtTerm -> resolveHashQualified $ L.Token (HQ'.toHQ ident) start end
-          )
-          (docTransclude d)
-          a
-
-    docWord :: Ann -> Doc.Word -> Term v Ann
-    docWord d (Doc.Word txt) = Term.app (gann d) (f d "Word") . Term.text d $ Text.pack txt
-
-    docGroup :: Ann -> Doc.Group (Term v Ann) -> Term v Ann
-    docGroup d (Doc.Group (Doc.Join leaves)) =
-      Term.app d (f d "Group") . Term.app d (f d "Join") . Term.list (ann leaves) $ toList leaves
-
--- Used by unbreakParas within docNormalize.  Doc literals are a joined sequence
--- segments.  This type describes a property of a segment.
-data UnbreakCase
-  = -- Finishes with a newline and hence does not determine whether the next
-    -- line starts with whitespace.
-    LineEnds
-  | -- Ends with "\n something", i.e. introduces an indented line.
-    StartsIndented
-  | -- Ends with "\nsomething", i.e. introduces an unindented line.
-    StartsUnindented
-  deriving (Eq, Show)
+-- | A bare @{\{\{...\}\}}@ form, parsed into the same sentinel
+-- application with an empty head name. The literal-expansion
+-- pass selects a handler by the form's expected type (the
+-- @Doc2@ handler by default where no type is recoverable) and
+-- replaces the sentinel before typechecking; the sentinel must
+-- never reach the typechecker or a stored term.
+bareForm :: forall m v. (Monad m, Var v) => P v m (Ann {- Annotation for the whole spanning form -}, Term v Ann)
+bareForm = P.label "bare literal" do
+  tok <- bareLiteral
+  let a = ann tok
+  pure $
+    ( a,
+      Term.apps' (Term.var a (Var.nameds literalFormVarName :: v))
+        [Term.text a "", Term.text a (Text.pack (L.payload tok))]
+    )
 
 delayQuote :: (Monad m, Var v) => TermP v m
 delayQuote = P.label "quote" do

@@ -236,7 +236,8 @@ wrapString s = wrap (lit $ fromString s)
 
 -- Wrap text, preserving whitespace (apart from at the wrap points.)
 -- Used in particular for viewing/displaying doc literals.
--- Should be understood in tandem with TermParser.docNormalize.
+-- Should be understood in tandem with the Doc2 provider's
+-- paragraph normalisation (unison-src/transcripts-using-base/doc-provider.u).
 -- See also unison-src/transcripts/doc-formatting.md.
 paragraphyText :: (LL.ListLike s Char, IsString s) => Text -> Pretty s
 paragraphyText = sep "\n" . fmap (wrapPreserveSpaces . text) . Text.splitOn "\n"

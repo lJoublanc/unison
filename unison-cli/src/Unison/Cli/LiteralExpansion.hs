@@ -123,13 +123,15 @@ runLiteralExpansionFor lenv names penv source uf = do
           }
   expandLiteralsInFile penv executor source uf
   where
-    runExpansionExpression ann headName body = do
-      isUnison <- routesUnisonTemplate lenv names uf headName
-      if isUnison
-        then do
-          result <- desugarUnisonBody penv ann ("$" <> headName <> "{{...}}") body
-          pure (UnisonTemplate <$> result)
-        else pure (Left (explicitHeadError headName))
+    runExpansionExpression ann headName body
+      | Text.null headName = runBareDoc2Expansion lenv names uf body
+      | otherwise = do
+          isUnison <- routesUnisonTemplate lenv names uf headName
+          if isUnison
+            then do
+              result <- desugarUnisonBody penv ann ("$" <> headName <> "{{...}}") body
+              pure (UnisonTemplate <$> result)
+            else pure (Left (explicitHeadError headName))
     runExpansionPattern ann headName body = do
       isUnison <- routesUnisonTemplate lenv names uf headName
       if isUnison
@@ -196,6 +198,27 @@ explicitHeadError :: Text -> ExpansionError
 explicitHeadError headName =
   plainErr ("$" <> headName <> "{{...}}: explicit notation heads are no longer supported; register the handler in the namespace of its result type (for example Text." <> headName <> ") and apply it with a bare {{...}} form")
 
+-- | The version-controlled future home of the Doc2 provider
+-- (decision D10). The name is intentional future-home text even
+-- though the library is not yet published to that namespace.
+noDoc2HandlerMessage :: Text
+noDoc2HandlerMessage = "no handler for Doc2: run install.lib @unison/doc"
+
+-- | Expand a bare @{\{\{...\}\}}@ form whose expected type could
+-- not be recovered (decision D11): such forms default to the
+-- @Doc2@ handler, exactly the meaning the built-in parser gave
+-- them. With no registered @Doc2@ handler this is the same
+-- hard error as a @Doc2@-typed position (decision D10).
+runBareDoc2Expansion :: LiteralEnv -> Names -> UnisonFile Symbol Ann -> Text -> IO (Either ExpansionError (ExpansionResult Symbol))
+runBareDoc2Expansion lenv names uf body = do
+  found <- scanTypedHandler lenv names uf (Type.ref () IOI.doc2Ref)
+  case found of
+    Left err -> pure (Left err)
+    Right Nothing -> pure (Left (plainErr noDoc2HandlerMessage))
+    Right (Just (handlerRef, declaredTy)) -> do
+      result <- evaluateHandler lenv handlerRef declaredTy body
+      pure ((\(proto, ty') -> ProtoExpansion handlerRef proto ty') <$> result)
+
 shadowedNamesOf :: Names -> UnisonFile Symbol Ann -> Names
 shadowedNamesOf names uf = Names.shadowing (UFNames.toNames uf) names
 
@@ -256,7 +279,15 @@ runTypedExpansionFor lenv names uf cache _ann sort expectedTyAnn body = do
       pure r
   case found of
     Left err -> pure (Left err)
-    Right Nothing -> pure (Right Nothing)
+    Right Nothing
+      | typeHeadRef expectedTy == Just IOI.doc2Ref ->
+          -- Decision D10 (Doc-to-literal migration phase 6): with
+          -- the built-in Doc parser gone, a bare form in a `Doc2`
+          -- position with no registered handler is a hard
+          -- expansion error at the form span (stamped and
+          -- prefixed by the caller), not a fallback.
+          pure (Left (plainErr noDoc2HandlerMessage))
+      | otherwise -> pure (Right Nothing)
     Right (Just (handlerRef, declaredTy)) -> case sort of
       ExpressionSort -> do
         result <- evaluateHandler lenv handlerRef declaredTy body

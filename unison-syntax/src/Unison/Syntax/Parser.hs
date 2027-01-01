@@ -19,7 +19,7 @@ module Unison.Syntax.Parser
     character,
     closeBlock,
     optionalCloseBlock,
-    doc,
+    bareLiteral,
     generalizedLiteral,
     failCommitted,
     failureIf,
@@ -82,7 +82,6 @@ import Data.Set qualified as Set
 import Data.Text qualified as Text
 import Text.Megaparsec (runParserT)
 import Text.Megaparsec qualified as P
-import U.Codebase.Reference (ReferenceType (..))
 import U.Util.Base32Hex qualified as Base32Hex
 import Unison.ABT qualified as ABT
 import Unison.DataDeclaration (Modifier (Unique))
@@ -103,8 +102,6 @@ import Unison.Reference (Reference)
 import Unison.Referent (Referent)
 import Unison.Syntax.Lexer.Unison qualified as L
 import Unison.Syntax.Name qualified as Name (toVar, unsafeParseVar)
-import Unison.Syntax.Parser.Doc qualified as Doc
-import Unison.Syntax.Parser.Doc.Data qualified as Doc
 import Unison.Syntax.Var qualified as Var
 import Unison.Term (MatchCase (..))
 import Unison.UnisonFile.Error qualified as UF
@@ -339,7 +336,7 @@ closeBlock :: (Ord v) => P v m (L.Token ())
 closeBlock = void <$> matchToken L.Close
 
 -- | With layout, blocks might “close” without an explicit outdent (e.g., not even a newline at the end of a
---  `Doc.Transclude`). This allows those blocks to be closed by EOF.
+--  a bare literal form). This allows those blocks to be closed by EOF.
 optionalCloseBlock :: (Ord v) => P v m (L.Token ())
 optionalCloseBlock = closeBlock <|> (\() -> L.Token () mempty mempty) <$> P.eof
 
@@ -534,11 +531,13 @@ string = queryToken getString
     getString (L.Textual s) = Just (Text.pack s)
     getString _ = Nothing
 
-doc ::
+-- | A bare @{\{\{...\}\}}@ form, as a token carrying the verbatim
+-- body text between the outer delimiters.
+bareLiteral ::
   (Ord v) =>
-  P v m (L.Token (Doc.UntitledSection (Doc.Tree (L.Token (ReferenceType, HQ'.HashQualified Name)) [L.Token L.Lexeme])))
-doc = queryToken \case
-  L.Doc d -> pure d
+  P v m (L.Token String)
+bareLiteral = queryToken \case
+  L.BareLiteral body -> pure body
   _ -> Nothing
 
 -- | A generalized literal form @$name{{body}}@ (prototype/tlm),

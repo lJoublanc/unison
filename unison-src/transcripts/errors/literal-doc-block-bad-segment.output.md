@@ -101,10 +101,11 @@ segment [6, 16) `x = 40 x +`: TrivialError 9 (Just (Tokens
 (Token {payload = Close, start = Pos {line = 3, column = 6}, end
 = Pos {line = 3, column = 6}} :| []))) (fromList [Label ('a' :|
 " field of the record being updated"),Label ('b' :| "ang"),Label
-('b' :| "inding"),Label ('d' :| "o"),Label ('f' :| "alse"),Label
-('f' :| "orce"),Label ('g' :| "eneralized literal"),Label ('h'
-:| "andle"),Label ('i' :| "f"),Label ('l' :| "et"),Label ('n' :|
-"ewline or semicolon"),Label ('q' :| "uasiquote"),Label ('q' :|
+('b' :| "are literal"),Label ('b' :| "inding"),Label ('d' :|
+"o"),Label ('f' :| "alse"),Label ('f' :| "orce"),Label ('g' :|
+"eneralized literal"),Label ('h' :| "andle"),Label ('i' :|
+"f"),Label ('l' :| "et"),Label ('n' :| "ewline or
+semicolon"),Label ('q' :| "uasiquote"),Label ('q' :|
 "uote"),Label ('r' :| "ecord section"),Label ('s' :|
 "plice"),Label ('t' :| "ermLink"),Label ('t' :| "rue"),Label
 ('t' :| "uple"),Label ('t' :| "ypeLink")]) (at lines 2-3)

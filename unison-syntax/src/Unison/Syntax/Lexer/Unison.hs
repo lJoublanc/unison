@@ -60,8 +60,6 @@ import Unison.Syntax.Lexer
 import Unison.Syntax.Lexer.Token (posP, tokenP)
 import Unison.Syntax.Name qualified as Name (isSymboly, nameP, toText, unsafeParseText)
 import Unison.Syntax.NameSegment qualified as NameSegment (ParseErr (..))
-import Unison.Syntax.Parser.Doc qualified as Doc
-import Unison.Syntax.Parser.Doc.Data qualified as Doc
 import Unison.Syntax.ReservedWords (delimiters, typeModifiers, typeOrAbility)
 import Unison.Syntax.ShortHash qualified as ShortHash (shortHashP)
 import Unison.Util.Bytes qualified as Bytes
@@ -136,7 +134,12 @@ data Lexeme
   | -- | hash literals
     Hash ShortHash
   | Err Err
-  | Doc (Doc.UntitledSection (Doc.Tree (Token (ReferenceType, HQ'.HashQualified Name)) [Token Lexeme]))
+  | -- | a bare @{\{\{...\}\}}@ form (prototype/tlm): the verbatim
+    -- body text between the outer delimiters, found extent-only
+    -- (see 'bareLiteral'). The body is provider text; the
+    -- expansion pass selects a handler by expected type, defaulting
+    -- to the @Doc2@ handler where no type is recoverable.
+    BareLiteral String
   | -- | a generalized literal form @$name{{body}}@ (prototype/tlm):
     -- the notation head name and the verbatim body text between the
     -- outer delimiters
@@ -363,151 +366,93 @@ displayLexeme = \case
   Bytes _b -> "bytes literal"
   Hash h -> Text.unpack (SH.toText h)
   Err e -> show e
-  Doc _ -> "doc structure"
+  BareLiteral _body -> "{{...}}"
   GeneralizedLiteral head _body -> "$" <> head <> "{{...}}"
 
--- | The `Doc` lexer as documented on unison-lang.org
-doc2 :: P [Token Lexeme]
-doc2 = do
-  -- Ensure we're at a doc before we start consuming tokens
-  P.lookAhead (lit "{{")
-  openStart <- posP
-  -- Produce any layout tokens, such as closing the last open block or virtual semicolons
-  -- We don't use 'token' on "{{" directly because we don't want to duplicate layout
-  -- tokens if we do the rewrite hack for type-docs below.
-  beforeStartToks <- token' ignore (pure ())
-  void $ lit "{{"
-  openEnd <- posP
-  CP.space
-  env0 <- S.get
-  -- Disable layout while parsing the doc block and reset the section number
-  (docTok, closeTok) <- local
-    (\env -> env {inLayout = False})
-    do
-      body <- Doc.doc (tokenP typeOrTerm) lexemes' . P.lookAhead $ lit "}}"
-      closeStart <- posP
-      lit "}}"
-      closeEnd <- posP
-      pure (Token (Doc body) openStart closeEnd, Token Close closeStart closeEnd)
-  -- Parse any layout tokens after the doc block, e.g. virtual semicolon
-  endToks <- token' ignore (pure ())
-  -- Hack to allow anonymous doc blocks before type decls
-  --   {{ Some docs }}             Foo.doc = {{ Some docs }}
-  --   ability Foo where      =>   ability Foo where
-  --
-  -- __FIXME__: This should be done _after_ parsing, not in lexing.
-  tn <- subsequentTypeName
-  pure $
-    beforeStartToks <> case (tn) of
-      -- If we're followed by a type, we rewrite the doc block to be a named doc block.
-      Just (WordyId tname)
-        | isTopLevel ->
-            Token (WordyId (HQ'.fromName (Name.snoc (HQ'.toName tname) NameSegment.docSegment))) openStart openEnd
-              : Token (Open "=") openStart openEnd
-              : docTok
-              -- We need an extra 'Close' here because we added an extra Open above.
-              : closeTok
-              : endToks
-        where
-          isTopLevel = length (layout env0) + maybe 0 (const 1) (opening env0) == 1
-      _ -> docTok : endToks
-  where
-    subsequentTypeName = P.lookAhead . P.optional $ do
-      let lit' s = lit s <* sp
-      let modifier = typeModifiersAlt (lit' . Text.unpack)
-      let declaration = typeOrAbility' <|> (S.gets allowClasses >>= guard >> separated wordySep (lit "class"))
-      _ <- optional modifier *> declaration *> sp
-      Token name start stop <- tokenP identifierP
-      if Name.isSymboly (HQ'.toName name)
-        then P.customFailure (Token (InvalidSymbolyId (Text.unpack (HQ'.toTextWith Name.toText name))) start stop)
-        else pure (WordyId name)
-    ignore _ _ _ = []
-    -- DUPLICATED
-    sp = P.try $ do
-      spaces <- P.takeWhile1P (Just "space") isSpace
-      close <- P.optional (P.lookAhead (lit "}}"))
-      case close of
-        Nothing -> guard $ ok spaces
-        Just _ -> pure ()
-      pure spaces
-      where
-        ok s = length [() | '\n' <- s] < 2
-
--- | Lex a generalized literal form @$name{{...}}@ (prototype/tlm).
+-- | Scan a literal body starting at pair depth 1 (just after the
+-- opening @{\{\{}}), returning the verbatim body text and the
+-- position where the closing @}}@ starts. Balance is counted on
+-- @{\{\{}}@ / @}}@ pairs; while inside nested @{\{\{...\}\}}@
+-- regions (where host code conventionally appears), Unison
+-- lexical rules for strings, character literals, and comments
+-- are applied so braces inside them do not affect the balance;
+-- at the outermost level the body is raw provider text.
 --
--- The lexer only recognises the outer form: a @$@ immediately
--- followed by a qualified name whose final segment begins with a
--- lowercase letter, then @{\{}@ immediately after the name. The
--- body is the verbatim source between the outer delimiters, found
--- by counting @{\{}@ / @}}@ balance. While inside nested
--- @{\{}...}}@ regions (where host code conventionally appears),
--- Unison lexical rules for strings, character literals, and
--- comments are applied so braces inside them do not affect the
--- balance; at the outermost level the body is treated purely as
--- raw provider text.
-generalizedLiteral :: P Lexeme
-generalizedLiteral = do
-  headName <- P.try generalizedHead
-  body <- scanBody (1 :: Int) []
-  pure $ GeneralizedLiteral headName body
+-- When @trackSingles@ is set (bare forms), single-brace depth at
+-- the outermost level is tracked as well: doc-level single-brace
+-- forms (@eval{...}, @{name}@ links, @source{...}) close with a
+-- single @}@, and a body ending in such a form puts @}}}@ at the
+-- end (the form's close immediately before the form close),
+-- which pair counting alone would cut short. While inside a
+-- single-brace form the same lexical skipping applies. Pair
+-- regions keep pair semantics (single braces inside host code
+-- are ignored), matching the provider's segment scanners.
+scanLiteralBody :: Bool -> P (String, Pos)
+scanLiteralBody trackSingles = go (1 :: Int) (0 :: Int) []
   where
-    -- The opening parse, in the same idiom as `open` in the reserved
-    -- token alternatives below (a single tokenP-wrapped literal),
-    -- except that no Open token or layout block is produced,
-    -- because the body is raw provider text. The surrounding P.try
-    -- restores the input on failure so the identifier alternative
-    -- can still tokenize a `$name` that is not a literal head.
-    generalizedHead = do
-      _ <- tokenP (char '$')
-      name <- qualifiedName
-      _ <- tokenP (lit "{{")
-      pure name
-    lowerStart c = wordyIdStartChar c && isLower c
-    segment startPred = do
-      c <- P.satisfy startPred
-      cs <- P.takeWhileP (Just "identifier") wordyIdChar
-      pure (c : cs)
-    qualifiedName = do
-      first <- segment wordyIdStartChar
-      rest <- many (char '.' *> segment lowerStart)
-      if null rest && not (lowerStart (case first of (c : _) -> c; [] -> '_' ))
-        then fail "generalized literal head must begin with a lowercase letter"
-        else pure $ first <> concat rest
-    scanBody depth accRev =
-      (do _ <- P.try (lit "}}")
-          if depth == 1
-            then pure $ reverse accRev
-            else scanBody (depth - 1) ('}': '}' : accRev))
-        <|> (do _ <- P.try (lit "{{")
-                scanBody (depth + 1) ('{': '{' : accRev))
-        <|> nestedOpeners
-        <|> do
-          c <- P.anySingle
-          scanBody depth (c : accRev)
+    go pairD singleD accRev
+      | pairD > 1 = pairMode
+      | trackSingles && singleD > 0 = singleMode
+      | otherwise = outerMode
       where
-        -- Inside a nested {{...}} region (depth > 1), where host code
-        -- conventionally appears, skip Unison strings, char literals,
-        -- and comments so their braces do not affect the balance. Each
-        -- opener is a P.try alternative tried before consuming a
-        -- single character; at the outermost level the body is raw.
+        pairMode =
+          (do _ <- posP
+              _ <- P.try (lit "}}")
+              go (pairD - 1) singleD ('}': '}' : accRev))
+            <|> (do _ <- P.try (lit "{{")
+                    go (pairD + 1) singleD ('{': '{' : accRev))
+            <|> nestedOpeners
+            <|> anyChar
+        singleMode =
+          (do _ <- P.try (char '}')
+              go pairD (singleD - 1) ('}': accRev))
+            <|> (do _ <- P.try (lit "{{")
+                    go (pairD + 1) singleD ('{': '{' : accRev))
+            <|> nestedOpeners
+            <|> (do _ <- P.try (char '{')
+                    go pairD (singleD + 1) ('{': accRev))
+            <|> anyChar
+        outerMode =
+          (do closeStart <- posP
+              _ <- P.try (lit "}}")
+              pure (reverse accRev, closeStart))
+            <|> (do _ <- P.try (lit "{{")
+                    go (pairD + 1) singleD ('{': '{' : accRev))
+            <|> singleOpen
+            <|> anyChar
+        singleOpen
+          | trackSingles = do
+              _ <- P.try (char '{')
+              go pairD 1 ('{': accRev)
+          | otherwise = fail "outermost body is raw provider text"
+        anyChar = do
+          c <- P.anySingle
+          go pairD singleD (c : accRev)
+        -- Inside a nested {{...}} region (pair depth > 1) or a
+        -- single-brace form, where host code conventionally
+        -- appears, skip Unison strings, char literals, and
+        -- comments so their braces do not affect the balance.
+        -- Each opener is a P.try alternative tried before
+        -- consuming a single character; at the outermost level
+        -- the body is raw.
         nestedOpeners =
-          if depth > 1
+          if pairD > 1 || (trackSingles && singleD > 0)
             then
               (do _ <- P.try (lit "--")
                   skipLineComment ('-': '-': accRev)
-                    >>= scanBody depth)
+                    >>= go pairD singleD)
                 <|> (do _ <- P.try (lit "{-")
                         skipBlockComment (1 :: Int) ('-': '{': accRev)
-                          >>= scanBody depth)
+                          >>= go pairD singleD)
                 <|> (do _ <- P.try (lit "\"\"\"")
                         goTriple ('"': '"': '"': accRev)
-                          >>= scanBody depth)
+                          >>= go pairD singleD)
                 <|> (do _ <- P.try (lit "\"")
                         goSingle ('"': accRev)
-                          >>= scanBody depth)
+                          >>= go pairD singleD)
                 <|> (do _ <- P.try (char '?')
                         scanCharLit ('?': accRev)
-                          >>= scanBody depth)
+                          >>= go pairD singleD)
             else fail "outermost body is raw provider text"
     goSingle acc = do
       c <- P.anySingle
@@ -547,6 +492,115 @@ generalizedLiteral = do
           c <- P.anySingle
           skipBlockComment nest (c : accRev)
 
+-- | Lex a bare @{\{\{...\}\}}@ form extent-only (the built-in "Doc"
+-- grammar is gone): the lexer recognises the outer form and emits
+-- the verbatim body as a 'BareLiteral' token. The body is found
+-- with 'scanLiteralBody', exactly as for generalized literal
+-- forms, so nested @{\{\{...\}\}}@ host-code regions are skipped
+-- with Unison lexical rules applied.
+bareLiteral :: P [Token Lexeme]
+bareLiteral = do
+  -- Ensure we're at a bare form before we start consuming tokens
+  P.lookAhead (lit "{{")
+  openStart <- posP
+  -- Produce any layout tokens, such as closing the last open block or virtual semicolons
+  -- We don't use 'token' on "{{" directly because we don't want to duplicate layout
+  -- tokens if we do the rewrite hack for type-docs below.
+  beforeStartToks <- token' ignore (pure ())
+  void $ lit "{{"
+  openEnd <- posP
+  env0 <- S.get
+  -- Disable layout while scanning the body
+  (bareTok, closeTok) <- local
+    (\env -> env {inLayout = False})
+    do
+      (body, closeStart) <- scanLiteralBody True
+      closeEnd <- posP
+      pure (Token (BareLiteral body) openStart closeEnd, Token Close closeStart closeEnd)
+  -- Parse any layout tokens after the bare form, e.g. virtual semicolon
+  endToks <- token' ignore (pure ())
+  -- Hack to allow anonymous doc blocks before type decls
+  --   {{ Some docs }}             Foo.doc = {{ Some docs }}
+  --   ability Foo where      =>   ability Foo where
+  --
+  -- __FIXME__: This should be done _after_ parsing, not in lexing.
+  tn <- subsequentTypeName
+  pure $
+    beforeStartToks <> case (tn) of
+      -- If we're followed by a type, we rewrite the doc block to be a named doc block.
+      Just (WordyId tname)
+        | isTopLevel ->
+            Token (WordyId (HQ'.fromName (Name.snoc (HQ'.toName tname) NameSegment.docSegment))) openStart openEnd
+              : Token (Open "=") openStart openEnd
+              : bareTok
+              -- We need an extra 'Close' here because we added an extra Open above.
+              : closeTok
+              : endToks
+        where
+          isTopLevel = length (layout env0) + maybe 0 (const 1) (opening env0) == 1
+      _ -> bareTok : endToks
+  where
+    subsequentTypeName = P.lookAhead . P.optional $ do
+      let lit' s = lit s <* sp
+      let modifier = typeModifiersAlt (lit' . Text.unpack)
+      let declaration = typeOrAbility' <|> (S.gets allowClasses >>= guard >> separated wordySep (lit "class"))
+      _ <- optional modifier *> declaration *> sp
+      Token name start stop <- tokenP identifierP
+      if Name.isSymboly (HQ'.toName name)
+        then P.customFailure (Token (InvalidSymbolyId (Text.unpack (HQ'.toTextWith Name.toText name))) start stop)
+        else pure (WordyId name)
+    ignore _ _ _ = []
+    -- DUPLICATED
+    sp = P.try $ do
+      spaces <- P.takeWhile1P (Just "space") isSpace
+      close <- P.optional (P.lookAhead (lit "}}"))
+      case close of
+        Nothing -> guard $ ok spaces
+        Just _ -> pure ()
+      pure spaces
+      where
+        ok s = length [() | '\n' <- s] < 2
+
+-- | Lex a generalized literal form @$name{{...}}@ (prototype/tlm).
+--
+-- The lexer only recognises the outer form: a @$@ immediately
+-- followed by a qualified name whose final segment begins with a
+-- lowercase letter, then @{\{}@ immediately after the name. The
+-- body is the verbatim source between the outer delimiters, found
+-- by counting @{\{}@ / @}}@ balance. While inside nested
+-- @{\{}...}}@ regions (where host code conventionally appears),
+-- Unison lexical rules for strings, character literals, and
+-- comments are applied so braces inside them do not affect the
+-- balance; at the outermost level the body is treated purely as
+-- raw provider text.
+generalizedLiteral :: P Lexeme
+generalizedLiteral = do
+  headName <- P.try generalizedHead
+  (body, _closeStart) <- scanLiteralBody False
+  pure $ GeneralizedLiteral headName body
+  where
+    -- The opening parse, in the same idiom as `open` in the reserved
+    -- token alternatives below (a single tokenP-wrapped literal),
+    -- except that no Open token or layout block is produced,
+    -- because the body is raw provider text. The surrounding P.try
+    -- restores the input on failure so the identifier alternative
+    -- can still tokenize a `$name` that is not a literal head.
+    generalizedHead = do
+      _ <- tokenP (char '$')
+      name <- qualifiedName
+      _ <- tokenP (lit "{{")
+      pure name
+    lowerStart c = wordyIdStartChar c && isLower c
+    segment startPred = do
+      c <- P.satisfy startPred
+      cs <- P.takeWhileP (Just "identifier") wordyIdChar
+      pure (c : cs)
+    qualifiedName = do
+      first <- segment wordyIdStartChar
+      rest <- many (char '.' *> segment lowerStart)
+      if null rest && not (lowerStart (case first of (c : _) -> c; [] -> '_' ))
+        then fail "generalized literal head must begin with a lowercase letter"
+        else pure $ first <> concat rest
 typeOrTerm :: (Monad m) => P.ParsecT (Token Err) String m (ReferenceType, HQ'.HashQualified Name)
 typeOrTerm = do
   mtype <- P.optional $ typeOrAbility' <* CP.space
@@ -558,18 +612,6 @@ typeOrAbility' = typeOrAbilityAlt (wordyKw . Text.unpack)
   where
     wordyKw kw = separated wordySep (lit kw)
 
-lexemes' :: P () -> P [Token Lexeme]
-lexemes' eof =
-  -- NB: `postLex` requires the token stream to start with an `Open`, otherwise it can’t create a `BlockTree`, so this
-  --     adds one, runs `postLex`, then removes it.
-  fmap (tail . postLex . (Token (Open "fake") mempty mempty :)) $
-    local (const $ initialEnv "DUMMY") do
-      p <- lexemes $ [] <$ eof
-      -- deals with a final "unclosed" block at the end of `p`)
-      unclosed <- takeWhile (("DUMMY" /=) . fst) . layout <$> S.get
-      finalPos <- posP
-      pure $ p <> replicate (length unclosed) (Token Close finalPos finalPos)
-
 -- | Consumes an entire Unison “module”.
 lexemes :: P [Token Lexeme] -> P [Token Lexeme]
 lexemes eof =
@@ -580,7 +622,7 @@ lexemes eof =
   where
     toks :: P [Token Lexeme]
     toks =
-      doc2
+      bareLiteral
         <|> token numeric
         <|> token character
         <|> reserved
@@ -1153,7 +1195,7 @@ instance P.VisualStream [Token Lexeme] where
       pretty Close = "<outdent>"
       pretty (Semi True) = "<virtual semicolon>"
       pretty (Semi False) = ";"
-      pretty (Doc d) = show d
+      pretty (BareLiteral b) = "{{" <> b <> "}}"
       pretty (GeneralizedLiteral h b) = "$" <> h <> "{{" <> b <> "}}"
       pad (Pos line1 col1) (Pos line2 col2) =
         if line1 == line2

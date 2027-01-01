@@ -10,8 +10,8 @@ forms in `Doc2`-typed positions (the `Doc2` exclusion in
 the `Parse` ability and claims splices for the code-bearing
 forms: transclusions, `@eval` (inline and fenced),
 `@typecheck` fences, examples, and type links. Term links
-splice as ordinary terms, which parse to the same delayed
-reference terms the built-in parser stores.
+splice as ordinary terms, which parse to delayed reference
+terms (the shape the renderers pattern-match).
 
 `formatExpression` reconstructs the markdown surface from a
 stored expansion, rendering embedded terms exclusively with
@@ -23,80 +23,17 @@ parsed by the provider earns its provenance marker only when
 the formatted body reparses to the identical expansion
 (width-zero round-trip check), so the `view` facsimiles below
 prove the round-trip for every inner form. Unmarked legacy
-documents (parsed by the built-in fallback, before the
-provider was loaded or in unannotated positions) are routed
-through the same formatter at view time (decision D6); with
-no provider registered they print as raw Doc2 applications,
-shown by the first `view` below.
+documents (stored Doc2 terms with no marker, for example from
+the base library) are routed through the same formatter at
+view time (decision D6); with no provider registered they
+print as raw Doc2 applications.
 
-Before the provider is loaded, bare forms keep their built-in
-meaning (the fallback stays until a later phase), and a legacy
-document views as raw Doc2 applications, because the Haskell
-facsimile printer is gone (decision D6):
-
-``` unison
-fallbackBare = {{Hello **world**}}
-
-fallbackAnnotated : Doc2
-fallbackAnnotated = {{Hello **world**}}
-```
-
-``` ucm :added-by-ucm
-  Loading changes detected in scratch.u.
-
-  + fallbackAnnotated : Doc2
-  + fallbackBare      : Doc2
-
-  Run `update` to apply these changes to your codebase.
-```
-
-``` ucm
-scratch/main> add
-
-  Okay, I'm searching the branch for code that needs to be
-  updated...
-
-  Done.
-```
-
-``` unison
-> fallbackBare
-> fallbackAnnotated
-> fallbackBare == fallbackAnnotated
-```
-
-``` ucm :added-by-ucm
-  Loading changes detected in scratch.u.
-
-  No changes found.
-
-    1 | > fallbackBare
-          ⧩
-          Paragraph
-            [Word "Hello", Doc2.Bold (Paragraph [Word "world"])]
-
-    2 | > fallbackAnnotated
-          ⧩
-          Paragraph
-            [Word "Hello", Doc2.Bold (Paragraph [Word "world"])]
-
-    3 | > fallbackBare == fallbackAnnotated
-          ⧩
-          true
-```
-
-``` ucm
-scratch/main> view fallbackAnnotated
-
-  fallbackAnnotated : Doc2
-  fallbackAnnotated =
-    docUntitledSection
-      [ docParagraph
-          [ docWord "Hello"
-          , docBold (docParagraph [docWord "world"])
-          ]
-      ]
-```
+Phase 6 removed the built-in Doc parser: a bare form with no
+registered `Doc2` handler is now a hard expansion error
+(`errors/literal-doc-no-handler.md`), and a bare form with no
+recoverable expected type defaults to the `Doc2` handler
+(decision D11, the `richBare` case below). The provider is
+registered first here:
 
 ``` ucm :hide
 scratch/main> load unison-src/transcripts-using-base/doc-provider.u
@@ -104,7 +41,7 @@ scratch/main> load unison-src/transcripts-using-base/doc-provider.u
 scratch/main> add
 ```
 
-The provider is registered now. Link and transclusion targets:
+Link and transclusion targets:
 
 ``` unison
 eqTarget : Nat
@@ -568,9 +505,11 @@ scratch/main> add
             ]
 ```
 
-The provider's value for a rich document is equal to the
-built-in parser's value for the same text (the unannotated
-definition still takes the built-in fallback):
+The provider's value for a rich document is equal in the
+annotated and unannotated definitions: the unannotated
+definition's bare form has no recoverable expected type, so
+it defaults to the registered `Doc2` handler (decision
+D11):
 
 ``` unison
 richAnnotated : Doc2
@@ -666,12 +605,13 @@ scratch/main> add
 
 Definitions parsed by the provider print back through its
 `formatExpression` (the round-trip check passed at `add`
-time, or the raw expansion would print instead). The legacy
-`richBare` and `fallbackAnnotated` documents, which carry no
-marker, are routed through the same formatter at view time:
+time, or the raw expansion would print instead). The
+unannotated `richBare` document defaults to the same provider
+and stores the identical marked term, so `view` shows the
+shared definition once:
 
 ``` ucm
-scratch/main> view richAnnotated richBare fallbackAnnotated evalLocal
+scratch/main> view richAnnotated richBare evalLocal
 
   evalLocal : Doc2
   evalLocal =
@@ -679,16 +619,8 @@ scratch/main> view richAnnotated richBare fallbackAnnotated evalLocal
     y = 41
     ({{result @eval{y Nat.+ 1}}} : Doc2)
 
-  fallbackAnnotated : Doc2
-  fallbackAnnotated = {{Hello **world**}}
-
   richAnnotated : Doc2
   richAnnotated =
-    use Nat +
-    {{Hello **world** {eqTarget} @eval{1 Nat.+ 2}     @source{eqTarget, type EqType} end}}
-
-  richBare : Doc2
-  richBare =
     use Nat +
     {{Hello **world** {eqTarget} @eval{1 Nat.+ 2}     @source{eqTarget, type EqType} end}}
 ```

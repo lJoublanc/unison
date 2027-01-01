@@ -453,7 +453,7 @@ stanza = watchExpression <|> unexpectedAction <|> binding
       -- this logic converts
       --   {{ A doc }}  to   foo.doc = {{ A doc }}
       --   foo = 42          foo = 42
-      doc <- P.optional (TermParser.doc2Block <* semi)
+      doc <- P.optional (TermParser.bareForm <* semi)
       binding@((_, v), _) <- TermParser.binding
       pure $ case doc of
         Nothing -> Binding binding

@@ -12,17 +12,20 @@ expected type, with `literal.Segment` unchanged as `(Nat, Nat)`.
     as a name (including `#hash` forms) in the client context and
     build a term/type-link term.
   - Every other expected type parses an ordinary term. A fresh
-    `forall a. a` expected type (the `@eval`/example case) leaves
+    `forall a. a` expected type (the `@eval` case) leaves
     the segment unannotated, so the surrounding proto-expansion
     constrains it during final-expansion typechecking: annotating
     with the forall type instead would treat `a` as rigid.
+  - A `literal.ExampleTerm a` expected-type head (phase 6) parses
+    an example term and builds the whole `syntax.docExample`
+    leaf, abstracting its application arguments' free variables.
 
 The toy providers below (`Text.toy` and `Any.toy`) dispatch on a
-body prefix purely to exercise each mode; the real `@unison/doc`
-provider is a later phase. Bare `{{...}}` forms with no known
-expected type (unannotated definitions and watches) keep their
-built-in `Doc2` meaning, while annotated positions select the
-handler for the annotated type.
+body prefix purely to exercise each mode. Bare `{{...}}` forms
+with no known expected type (unannotated definitions and
+watches) default to the registered `Doc2` handler (decision
+D11, loaded for case (d) below), while annotated positions
+select the handler for the annotated type.
 
 ``` ucm :hide
 scratch/main> builtins.mergeio
@@ -294,9 +297,16 @@ evalText = {{eval:"hi"}}
           Any "hi"
 ```
 
-(d) Bare forms: with no recoverable expected type they keep the
-built-in `Doc2` meaning (even though `Text.toy` is registered),
-while an annotated position selects the handler for that type:
+(d) Bare forms: with no recoverable expected type they default
+to the registered `Doc2` provider (loaded here; even though
+`Text.toy` is registered), while an annotated position selects
+the handler for that type:
+
+``` ucm :hide
+scratch/main> load unison-src/transcripts-using-base/doc-provider.u
+
+scratch/main> add
+```
 
 ``` unison
 docBare = {{Hello **world**}}

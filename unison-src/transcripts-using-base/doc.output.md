@@ -13,6 +13,12 @@ Unison documentation is written in Unison and has some neat features:
 
 Documentation blocks start with `{{` and end with a matching `}}`. You can introduce doc blocks anywhere you'd use an expression, and you can also have anonymous documentation blocks immediately before a top-level term or type.
 
+``` ucm :hide
+> load unison-src/transcripts-using-base/doc-provider.u
+
+> add
+```
+
 ``` unison
 name : Doc2
 name = {{Alice}}
@@ -73,12 +79,6 @@ The `docs ImportantConstant` command will look for `ImportantConstant.doc` in th
 ## Syntax guide
 
 First, we'll load the `syntax.u` file which has examples of all the syntax:
-
-``` ucm :hide
-> load unison-src/transcripts-using-base/doc-provider.u
-
-> add
-```
 
 ``` ucm
 > load ./unison-src/transcripts-using-base/doc.md.files/syntax.u
@@ -435,13 +435,13 @@ and the rendered output using `display`:
     
     This is an aside. {{syntax.docAside ((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "Some", syntax.docWord "extra", syntax.docWord "detail", syntax.docWord "that", syntax.docWord "doesn't", syntax.docWord "belong", syntax.docWord "in", syntax.docWord "main", syntax.docWord "text."]]) : Doc2)}}
     
-    {{syntax.docCallout Optional.None (syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "This", syntax.docWord "is", syntax.docWord "an", syntax.docWord "important", syntax.docWord "callout,", syntax.docWord "with", syntax.docWord "no", syntax.docWord "icon."]])}}
+    {{syntax.docCallout Optional.None ((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "This", syntax.docWord "is", syntax.docWord "an", syntax.docWord "important", syntax.docWord "callout,", syntax.docWord "with", syntax.docWord "no", syntax.docWord "icon."]]) : Doc2)}}
     
-    {{syntax.docCallout (Optional.Some (syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "🌻"]])) (syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "This", syntax.docWord "is", syntax.docWord "an", syntax.docWord "important", syntax.docWord "callout,", syntax.docWord "with", syntax.docWord "an", syntax.docWord "icon.", syntax.docWord "The", syntax.docWord "text", syntax.docWord "wraps", syntax.docWord "onto", syntax.docWord "multiple", syntax.docWord "lines."]])}}
+    {{syntax.docCallout (Optional.Some ((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "🌻"]]) : Doc2)) ((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "This", syntax.docWord "is", syntax.docWord "an", syntax.docWord "important", syntax.docWord "callout,", syntax.docWord "with", syntax.docWord "an", syntax.docWord "icon.", syntax.docWord "The", syntax.docWord "text", syntax.docWord "wraps", syntax.docWord "onto", syntax.docWord "multiple", syntax.docWord "lines."]]) : Doc2)}}
     
     {{syntax.docBlockquote ((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "\"And", syntax.docWord "what", syntax.docWord "is", syntax.docWord "the", syntax.docWord "use", syntax.docWord "of", syntax.docWord "a", syntax.docWord "book,\"", syntax.docWord "thought", syntax.docWord "Alice,", syntax.docWord "\"without", syntax.docWord "pictures", syntax.docWord "or", syntax.docWord "conversation?\""], syntax.docParagraph [syntax.docItalic (syntax.docParagraph [syntax.docWord "Lewis", syntax.docWord "Carroll,", syntax.docWord "Alice's", syntax.docWord "Adventures", syntax.docWord "in", syntax.docWord "Wonderland"])]]) : Doc2)}}
     
-    {{syntax.docTooltip ((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "Hover", syntax.docWord "over", syntax.docWord "me"]]) : Doc2) (syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "Extra", syntax.docWord "detail"]])}}
+    {{syntax.docTooltip ((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "Hover", syntax.docWord "over", syntax.docWord "me"]]) : Doc2) ((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "Extra", syntax.docWord "detail"]]) : Doc2)}}
     
     {{syntax.docTable [[((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "a"]]) : Doc2), ((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "b"]]) : Doc2), ((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "A", syntax.docWord "longer", syntax.docWord "paragraph", syntax.docWord "that", syntax.docWord "will", syntax.docWord "split", syntax.docWord "onto", syntax.docWord "multiple", syntax.docWord "lines,", syntax.docWord "such", syntax.docWord "that", syntax.docWord "this", syntax.docWord "row", syntax.docWord "occupies", syntax.docWord "multiple", syntax.docWord "lines", syntax.docWord "in", syntax.docWord "the", syntax.docWord "rendered", syntax.docWord "table."]]) : Doc2)], [((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "Some", syntax.docWord "text"]]) : Doc2), ((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "More", syntax.docWord "text"]]) : Doc2), ((syntax.docUntitledSection [syntax.docParagraph [syntax.docWord "Zounds!"]]) : Doc2)]]}}}}
 

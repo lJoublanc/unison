@@ -15,8 +15,6 @@ library:
     - bytes
     - containers
     - crypton
-    - deriving-compat
-    - extra
     - free
     - lens
     - megaparsec
@@ -39,13 +37,10 @@ tests:
       - base
       - code-page
       - easytest
-      - free
       - megaparsec
-      - unison-core1
       - unison-prelude
       - unison-syntax
       - unison-util-bytes
-      - unison-util-recursion
       - text
     main: Main.hs
     source-dirs: test

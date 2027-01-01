@@ -4,6 +4,14 @@
   Done.
 ```
 
+``` ucm :hide
+> builtins.mergeio
+
+> load unison-src/transcripts-using-base/doc-provider.u
+
+> add
+```
+
 ``` unison
 {{A doc directly in the namespace.}}
 some.ns.direct = 1

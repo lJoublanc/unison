@@ -81,7 +81,7 @@ import Unison.Symbol (Symbol)
 import Unison.Syntax.HashQualifiedPrime qualified as HQ' (toText)
 import Unison.Syntax.Lexer.Token qualified as LToken
 import Unison.Syntax.Lexer.Unison qualified as L
-import Unison.Syntax.LiteralExpansion (plainErr)
+import Unison.Syntax.LiteralExpansion (blankBareLiterals, plainErr)
 import Unison.Syntax.Name qualified as Name
 import Unison.Syntax.NameSegment qualified as NameSegment
 import Unison.Syntax.Parser qualified as Parser
@@ -113,6 +113,16 @@ checkFileByUri doc = runMaybeT do
 
 -- | Lex, parse, and typecheck a file.
 -- This is split off for easier testing without needing to mock the VFS.
+-- | Blank bare-form sentinels in a parsed file for fallback
+-- typechecking when expansion fails: the sentinel term cannot
+-- typecheck, while a blank infers freely, so definitions
+-- after the failed form keep their analysis (phase 5
+-- fallback, updated for the phase 6 sentinel).
+blankBareInFile :: UF.UnisonFile Symbol Ann -> UF.UnisonFile Symbol Ann
+blankBareInFile uf = case uf of
+  UF.UnisonFileId fn ds es terms watches ->
+    UF.UnisonFileId fn ds es (Map.map (\(a, tm) -> (a, blankBareLiterals tm)) terms) (Map.map (map (\(v, a, tm) -> (v, a, blankBareLiterals tm))) watches)
+
 checkFileContents :: (Lspish m) => Uri -> Text -> FileVersion -> Text -> MaybeT m FileAnalysis
 checkFileContents fileUri sourceName fileVersion contents = do
   pp <- lift getCurrentProjectPath
@@ -190,8 +200,8 @@ checkFileContents fileUri sourceName fileVersion contents = do
             Just pf0 -> do
               expanded <- UnliftIO.tryAny (runLiteralExpansionFor literalEnv parseNames expansionPenv finalSrcText pf0)
               pure case expanded of
-                Left ex -> (Just pf0, Just (plainErr ("literal expansion failed unexpectedly: " <> tShow ex)))
-                Right (Left err) -> (Just pf0, Just err)
+                Left ex -> (Just (blankBareInFile pf0), Just (plainErr ("literal expansion failed unexpectedly: " <> tShow ex)))
+                Right (Left err) -> (Just (blankBareInFile pf0), Just err)
                 Right (Right pf1) -> (Just pf1, Nothing)
           fmap (\(a, b, c, d) -> (a, b, c, d, pulledIn, Nothing, expansionError)) $ Codebase.runTransaction cb do
             case fileToTypecheck of

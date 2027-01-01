@@ -30,6 +30,7 @@ module Unison.Syntax.LiteralExpansion
     desugarUnisonBodyPattern,
     expandLiteralsInFile,
     expandLiteralsInTerm,
+    blankBareLiterals,
   )
 where
 
@@ -51,6 +52,7 @@ import Unison.NameSegment qualified as NameSegment
 import Unison.ConstructorReference (GConstructorReference)
 import Unison.Lexer.Pos (Pos (..))
 import Unison.Parser.Ann (Ann (..))
+import Unison.Parser.Ann qualified as Ann
 import Unison.Parsers qualified as Parsers
 import Unison.Prelude
 import Unison.Pattern (Pattern)
@@ -60,6 +62,7 @@ import Unison.Reference qualified as Reference
 import Unison.Syntax.HashQualified qualified as HQText
 import Unison.Syntax.Lexer.Token (Token (..))
 import Unison.Syntax.LiteralProto (ProtoABT (..), ProtoF (..), ProtoLit (..), ProtoMatchCase (..), ProtoPat (..), ProtoTerm (..), protoFreeVars, protoPatSplices, protoSplices, protoTermPatSplices)
+import Unison.Syntax.Name qualified as SName
 import Unison.Syntax.Parser qualified as Parser
 import Unison.Syntax.TermParser (AntiqPayload (..), desugarUnisonPatternTemplate, desugarUnisonTemplate, literalFormVarName)
 import Unison.Term (MatchCase (..), Term)
@@ -312,12 +315,14 @@ expandLiteralsInTerm penv executor source rootExpected typeEnv tm = do
         _ -> pure finalExpansion
     -- Type-directed selection (issue #1): a propagation walk that
     -- recovers expected types at annotated and otherwise-known
-    -- positions and expands bare documentation forms against a
-    -- registered handler for that type. Positions whose expected
-    -- type cannot be recovered fall back to the existing expansion
-    -- scan below, leaving bare forms as Doc literals. The ordinary
-    -- typechecker rechecks every expansion afterwards, so an
-    -- incomplete propagation only loses coverage.
+    -- positions and expands bare forms against a registered
+    -- handler for that type. Positions whose expected type
+    -- cannot be recovered fall back to the existing expansion
+    -- scan below, which defaults bare forms to the @Doc2@
+    -- handler (the executor reports the no-handler error where
+    -- none is registered). The ordinary typechecker rechecks
+    -- every expansion afterwards, so an incomplete propagation
+    -- only loses coverage.
     expandTypedExprForm :: Ann -> Type v Ann -> Text -> IO (Either ExpansionError (Maybe (Term v Ann)))
     expandTypedExprForm ann ty body = do
       execResult <- runTypedExpansion executor ann ExpressionSort ty body
@@ -354,9 +359,9 @@ expandLiteralsInTerm penv executor source rootExpected typeEnv tm = do
     absChain names t = foldr (\v acc -> ABT.abs' (ABT.annotation acc) v acc) t names
     walkTyped :: Map.Map Text (Type v Ann) -> Maybe (Type v Ann) -> Term v Ann -> IO (Either ExpansionError (Term v Ann))
     walkTyped env expected tm
-      | isDocLiteralTerm penv tm,
-        Just ty <- selectionType expected,
-        Just body <- sliceDocBody source (ABT.annotation tm) = do
+      | Just (headName, body) <- sentinelParts tm,
+        Text.null headName,
+        Just ty <- selectionType expected = do
           typedResult <- expandTypedExprForm (ABT.annotation tm) ty body
           case typedResult of
             Left err -> pure (Left err)
@@ -466,10 +471,10 @@ expandLiteralsInTerm penv executor source rootExpected typeEnv tm = do
           origNames = snd <$> binders
           guard0 = fmap (snd . ABT.unabsA) guard
       typedPatR <- case pat of
-        Pattern.LiteralForm loc headText _
+        Pattern.LiteralForm loc headText patBody
           | Text.null headText,
             Just sty <- scrutTy,
-            Just bodyText <- sliceDocBody source loc ->
+            Just bodyText <- barePatternBody source loc patBody ->
               expandTypedPatternForm loc (stripSelectionType sty) bodyText
         _ -> pure (Right Nothing)
       case typedPatR of
@@ -511,13 +516,20 @@ expandLiteralsInTerm penv executor source rootExpected typeEnv tm = do
         mfty <- synthType env f
         pure (mfty >>= arrowCodomain)
       _ -> pure Nothing
-    -- Splice segments are parsed in one of three modes inferred
+    -- Splice segments are parsed in one of four modes inferred
     -- from the segment's expected type (see 'spliceMode'):
     -- a @literal.BlockTerm a@ head parses a multi-statement block
-    -- and annotates with @a@; @Link.Term@/@Link.Type@ resolve the
-    -- segment text as a name in the client context and build a
-    -- term/type-link term; every other expected type parses an
-    -- ordinary term. @literal.Segment@ itself stays @(Nat, Nat)@.
+    -- and annotates with @a@; a @literal.ExampleTerm a@ head
+    -- parses an example term, abstracts its application
+    -- arguments' free variables into a lambda, and builds the
+    -- whole @syntax.docExample@ leaf (the segment's replacement
+    -- is the leaf, not the example term alone: the provider
+    -- cannot know the abstracted count when it writes its
+    -- proto-expansion, so the compiler supplies it); @Link.Term@/
+    -- @Link.Type@ resolve the segment text as a name in the
+    -- client context and build a term/type-link term; every
+    -- other expected type parses an ordinary term.
+    -- @literal.Segment@ itself stays @(Nat, Nat)@.
     parseSplices ::
       Ann -> Text -> Text -> [((Int, Int), Type v ())] -> IO (Either ExpansionError [(v, Term v Ann)])
     parseSplices ann headName body splices = go [] (List.nub splices)
@@ -550,25 +562,94 @@ expandLiteralsInTerm penv executor source rootExpected typeEnv tm = do
                       <> ": could not parse spliced block segment ["
                       <> tshow start <> ", " <> tshow end <> ") `" 
                       <> segmentText <> "`: " <> tshow perr
-              Right parsed -> expandAndAnnotate wrapped innerTy innerTy (stripDelay parsed)
-          OrdinarySpliceMode -> do
+              Right parsed -> expandAndAnnotate wrapped innerTy innerTy (addImplicitUnitTerm (stripDelay parsed))
+          ExampleSpliceMode innerTy -> do
+            -- Parse the example term ordinarily, expand any
+            -- literal forms inside it, then build the
+            -- @syntax.docExample@ leaf exactly as the built-in
+            -- Doc parser did: when the term is an application,
+            -- its arguments' free variables are abstracted
+            -- into a lambda under the delay and counted in the
+            -- builder's first argument. Ordinary (@eval-style)
+            -- splices are unaffected, so enclosing locals in
+            -- those segments still resolve by capture.
             parseResult <- Parsers.parseTerm (Text.unpack segmentText) penv
             case parseResult of
               Left perr ->
                 pure . Left $
                   segmentErr ann headName body (start, end) $
                     formDescription headName
-                      <> ": could not parse spliced segment ["
-                      <> tshow start <> ", " <> tshow end <> ") `" 
+                      <> ": could not parse spliced example segment ["
+                      <> tshow start <> ", " <> tshow end <> ") `"
                       <> segmentText <> "`: " <> tshow perr
+              Right parsed -> case bindSegmentNames parsed of
+                Left err -> pure (Left err)
+                Right bound -> do
+                  expandedResult <- expandLiteralsInTerm penv executor segmentText (Just (typeWithAnn innerTy ann)) typeEnv bound
+                  case expandedResult of
+                    Left err -> pure (Left err)
+                    Right expanded -> pure (Right (exampleLeafTerm penv ann expanded))
+          OrdinarySpliceMode -> do
+            parseResult <- Parsers.parseTerm (Text.unpack segmentText) penv
+            case parseResult of
+              Left perr ->
+                -- Operator names are not terms on their own
+                -- (`Nat.+` fails the term parse), but link and
+                -- signature segments naming them splice
+                -- ordinarily in the Doc provider (phases 3/6)
+                -- and the built-in Doc parser resolved their
+                -- name tokens directly. Retry the segment as a
+                -- parenthesised section, which parses through
+                -- the ordinary name resolution (and keeps
+                -- file-local operator names as variables).
+                -- Segments that are neither terms nor sections
+                -- keep the segment-attributed parse error.
+                do
+                  let sectionText = "(" <> Text.strip segmentText <> ")"
+                  sectionResult <- Parsers.parseTerm (Text.unpack sectionText) penv
+                  case sectionResult of
+                    Right sectionParsed -> expandAndAnnotate sectionText expectedTy expectedTy sectionParsed
+                    Left _serr ->
+                      pure . Left $
+                        segmentErr ann headName body (start, end) $
+                          formDescription headName
+                            <> ": could not parse spliced segment ["
+                            <> tshow start <> ", " <> tshow end <> ") `" 
+                            <> segmentText <> "`: " <> tshow perr
               Right parsed -> expandAndAnnotate segmentText expectedTy expectedTy parsed
           where
             expandAndAnnotate :: Text -> Type v () -> Type v () -> Term v Ann -> IO (Either ExpansionError (Term v Ann))
-            expandAndAnnotate sourceText expectedForExpansion annTy parsed = do
-              expandedResult <- expandLiteralsInTerm penv executor sourceText (Just (typeWithAnn expectedForExpansion ann)) typeEnv parsed
-              case expandedResult of
+            expandAndAnnotate sourceText expectedForExpansion annTy parsed =
+              case bindSegmentNames parsed of
                 Left err -> pure (Left err)
-                Right expanded -> pure (Right (annotateSplice ann annTy expanded))
+                Right bound -> do
+                  expandedResult <- expandLiteralsInTerm penv executor sourceText (Just (typeWithAnn expectedForExpansion ann)) typeEnv bound
+                  case expandedResult of
+                    Left err -> pure (Left err)
+                    Right expanded -> pure (Right (annotateSplice ann annTy expanded))
+            -- | Resolve a parsed segment's free names against the
+            -- client namespace, as the file parser's @bindNames@
+            -- pass does for whole files: free type variables in
+            -- segment annotations (`cube : Nat -> Nat` in a
+            -- @typecheck fence) become type references, and
+            -- uniquely resolving free term variables become
+            -- references. Enclosing locals and file-local terms
+            -- are absent from the namespace and stay variables,
+            -- so capture by enclosing binders still works.
+            -- Unresolvable type names are segment-attributed
+            -- here instead of failing typechecker closedness
+            -- with a segment-relative span.
+            bindSegmentNames :: Term v Ann -> Either ExpansionError (Term v Ann)
+            bindSegmentNames tm =
+              case Term.bindNames SName.unsafeParseVar SName.toVar Set.empty penv.names tm of
+                Right tm' -> Right tm'
+                Left failures ->
+                  Left $
+                    segmentErr ann headName body (start, end) $
+                      formDescription headName
+                        <> ": could not resolve names in spliced segment ["
+                        <> tshow start <> ", " <> tshow end <> ") `"
+                        <> segmentText <> "`: " <> tshow (toList failures)
             resolveRefSegment :: Bool -> Ann -> Text -> Text -> Text -> (Int, Int) -> Type v () -> Either ExpansionError (Term v Ann)
             resolveRefSegment isTerm ann headName body segmentText (start, end) expectedTy =
               let kindName = if isTerm then "Link.Term" else "Link.Type"
@@ -1083,27 +1164,19 @@ sentinelParts tm = case tm of
     | Var.name v == Text.pack literalFormVarName -> Just (headName, body)
   _ -> Nothing
 
--- | Whether a term is a bare documentation form: an application of
--- the parser-generated @syntax.docUntitledSection@ variable (see
--- @TermParser.doc2Block@). Type-directed selection (issue #1)
--- treats such a term as a pending bare literal when an expected
--- type is known; otherwise it is left untouched as a Doc literal.
-isDocLiteralTerm :: (Var v) => Parser.ParsingEnv IO -> Term v Ann -> Bool
-isDocLiteralTerm penv tm = case tm of
-  Term.App' (Term.Var' v) _ | Var.nameStr v == "syntax.docUntitledSection" -> True
-  Term.App' (Term.Ref' r) _ -> r `elem` docUntitledRefs penv.names
-  _ -> False
-
--- | References that the parsing names snapshot assigns to the
--- @syntax.docUntitledSection@ definition. Parsed files resolve
--- known names to references before expansion, so the head of a
--- documentation term is usually a `Ref` rather than a variable.
-docUntitledRefs :: Names -> [Reference]
-docUntitledRefs names =
-  [ r
-  | (n, Referent.Ref r) <- Relation.toList names.terms,
-    (take 2 (NameSegment.toUnescapedText <$> toList (Name.reverseSegments n))) == ["docUntitledSection", "syntax"]
-  ]
+-- | Replace bare-form sentinel applications (empty head) with
+-- blanks, leaving headed forms untouched. For fallback
+-- typechecking of an unexpanded file (the LSP file-analysis
+-- path, phase 5): a bare sentinel cannot typecheck (there is
+-- no built-in Doc term behind it any more), while a blank
+-- infers freely, so the rest of the file keeps its analysis
+-- alongside the expansion diagnostic. The CLI load path never
+-- uses this; its expansion failures are hard errors.
+blankBareLiterals :: (Var v) => Term v Ann -> Term v Ann
+blankBareLiterals =
+  ABT.visitPure \tm -> case sentinelParts tm of
+    Just (headName, _) | Text.null headName -> Just (Term.blank (ABT.annotation tm))
+    _ -> Nothing
 
 -- | Strip forall, annotation, and effect wrappers from an expected
 -- type for handler selection: handlers are pinned at the bare
@@ -1143,14 +1216,17 @@ listElemType ty = case stripSelectionType ty of
   _ -> Nothing
 
 -- | The parse mode of a splice segment, inferred from its
--- expected type (Doc-to-literal migration, phases 1-2): a
+-- expected type (Doc-to-literal migration, phases 1-2 and 6): a
 -- @literal.BlockTerm a@ head parses a block segment and annotates
--- with @a@, @Link.Term@/@Link.Type@ heads resolve a reference, and
--- every other expected type parses an ordinary term. This needs
--- no change to @literal.Segment@, which stays @(Nat, Nat)@.
+-- with @a@, a @literal.ExampleTerm a@ head builds a whole
+-- @syntax.docExample@ leaf, @Link.Term@/@Link.Type@ heads resolve
+-- a reference, and every other expected type parses an ordinary
+-- term. This needs no change to @literal.Segment@, which stays
+-- @(Nat, Nat)@.
 data SpliceMode v
   = OrdinarySpliceMode
   | BlockSpliceMode (Type v ())
+  | ExampleSpliceMode (Type v ())
   | RefTermSpliceMode
   | RefTypeSpliceMode
 
@@ -1158,6 +1234,8 @@ spliceMode :: (Var v) => Parser.ParsingEnv IO -> Type v () -> SpliceMode v
 spliceMode penv expectedTy = case stripSpliceType expectedTy of
   Type.Apps' (Type.Ref' r) [arg] | isBlockTermRef penv r -> BlockSpliceMode arg
   Type.Ref' r | isBlockTermRef penv r -> BlockSpliceMode (DD.unitType ())
+  Type.Apps' (Type.Ref' r) [arg] | isExampleTermRef penv r -> ExampleSpliceMode arg
+  Type.Ref' r | isExampleTermRef penv r -> ExampleSpliceMode (DD.unitType ())
   Type.Ref' r | r == Type.termLinkRef -> RefTermSpliceMode
   Type.Ref' r | r == Type.typeLinkRef -> RefTypeSpliceMode
   _ -> OrdinarySpliceMode
@@ -1173,23 +1251,30 @@ stripSpliceType ty = case Type.unForalls ty of
       ([], _) -> ty
       (_, t) -> stripSpliceType t
 
--- | Whether a type reference is the @literal.BlockTerm@ marker:
--- either the builtin reference a provider can construct by name,
--- or any type in the client names whose last two segments are
--- @literal.BlockTerm@ (for example a definition in a provider
+-- | Whether a type reference is one of the splice-mode marker
+-- types (@literal.BlockTerm@, @literal.ExampleTerm@): either the
+-- builtin reference a provider can construct by name, or any
+-- type in the client names whose last two segments are
+-- @literal.<marker>@ (for example a definition in a provider
 -- library installed in the codebase).
-isBlockTermRef :: Parser.ParsingEnv IO -> Reference -> Bool
-isBlockTermRef penv r
-  | r == Reference.Builtin "literal.BlockTerm" = True
+isMarkerRef :: Parser.ParsingEnv IO -> Text -> Reference -> Bool
+isMarkerRef penv marker r
+  | r == Reference.Builtin ("literal." <> marker) = True
   | otherwise =
-      any isLiteralBlockTermName
+      any isMarkerName
         [n | (n, r2) <- Relation.toList penv.names.types, r2 == r]
   where
-    isLiteralBlockTermName n = case toList (Name.reverseSegments n) of
+    isMarkerName n = case toList (Name.reverseSegments n) of
       seg1 : seg2 : _ ->
-        NameSegment.toUnescapedText seg1 == "BlockTerm"
+        NameSegment.toUnescapedText seg1 == marker
           && NameSegment.toUnescapedText seg2 == "literal"
       _ -> False
+
+isBlockTermRef :: Parser.ParsingEnv IO -> Reference -> Bool
+isBlockTermRef penv = isMarkerRef penv "BlockTerm"
+
+isExampleTermRef :: Parser.ParsingEnv IO -> Reference -> Bool
+isExampleTermRef penv = isMarkerRef penv "ExampleTerm"
 
 -- | Whether an expected splice type is unconstrained (a forall
 -- head or a bare type variable, as a provider declares for
@@ -1221,6 +1306,80 @@ stripDelay tm = case tm of
   Term.Delay' body -> body
   _ -> tm
 
+-- | Give a parsed @do@ block the implicit unit result the
+-- built-in Doc parser's @block'@ added for example blocks
+-- (Doc-to-literal migration phase 6, deviation 1a): when the
+-- block ends in a binding rather than an action, the @do@ parse
+-- leaves a missing-result placeholder variable as the block
+-- result, which would fail final typechecking as unresolved.
+-- Substituting the unit term for that placeholder matches
+-- @block' True@ exactly (the placeholder is inserted only for
+-- binding- or destructuring-ended blocks), and applies to
+-- every block segment: the provider cannot alter segment text,
+-- and an @eval@ fence ending in a binding previously failed
+-- the same way, so gaining the unit there is the same change.
+addImplicitUnitTerm :: (Var v) => Term v Ann -> Term v Ann
+addImplicitUnitTerm tm =
+  case [v | v <- Set.toList (ABT.freeVars tm), Var.typeOf v == Var.MissingResult] of
+    [] -> tm
+    (v : _) -> ABT.substs [(v, DD.unitTerm (ABT.annotation tm))] tm
+
+-- | Build the @syntax.docExample@ leaf for an example segment,
+-- exactly as the built-in Doc parser's @docLeaf@ for @Example@
+-- did: when the term is an application, the free variables of
+-- its arguments (only its arguments, not its head) are
+-- abstracted into a lambda under the delay, and their count is
+-- the builder's first argument; otherwise the count is zero
+-- and the term is delayed as-is. The head resolves through the
+-- parsing names to the @syntax.docExample@ reference where one
+-- is available.
+exampleLeafTerm :: (Var v) => Parser.ParsingEnv IO -> Ann -> Term v Ann -> Term v Ann
+exampleLeafTerm penv ann tm =
+  let (fvs, bodyTm) = case tm of
+        Term.Apps' _ xs ->
+          let fvs = nubVars (concatMap (toList . Term.freeVars) xs)
+           in (fvs, Term.lam' (Ann.clearSourceRole (ABT.annotation tm)) ((mempty,) <$> fvs) tm)
+        _ -> ([], tm)
+      delayed = Term.delay (Ann.clearSourceRole (ABT.annotation tm)) bodyTm
+   in Term.apps' (docExampleHead penv ann) [Term.nat ann (fromIntegral (length fvs)), delayed]
+
+nubVars :: (Ord v) => [v] -> [v]
+nubVars = go Set.empty
+  where
+    go _ [] = []
+    go seen (x : xs)
+      | Set.member x seen = go seen xs
+      | otherwise = x : go (Set.insert x seen) xs
+
+-- | The head term for a @syntax.docExample@ application: the
+-- reference the parsing names assign to a @docExample@ name in
+-- a @syntax@ namespace (preferring the exact root name), or the
+-- bare variable where the names snapshot has none (the
+-- built-in parser emitted the variable and left resolution to
+-- the ordinary name-resolution pass).
+docExampleHead :: (Var v) => Parser.ParsingEnv IO -> Ann -> Term v Ann
+docExampleHead penv ann =
+  case exactRef <|> anyRef of
+    Just r -> Term.ref ann r
+    Nothing -> Term.var ann (Var.nameds "syntax.docExample")
+  where
+    namedRefs =
+      [ (n, r)
+      | (n, Referent.Ref r) <- Relation.toList penv.names.terms,
+        isDocExampleName n
+      ]
+    isDocExampleName n = case toList (Name.reverseSegments n) of
+      seg1 : seg2 : _ ->
+        NameSegment.toUnescapedText seg1 == "docExample"
+          && NameSegment.toUnescapedText seg2 == "syntax"
+      _ -> False
+    exactRef = case [r | (n, r) <- namedRefs, (NameSegment.toUnescapedText <$> toList (Name.segments n)) == ["syntax", "docExample"]] of
+      (r : _) -> Just r
+      [] -> Nothing
+    anyRef = case Set.toList (Set.fromList [r | (_n, r) <- namedRefs]) of
+      [] -> Nothing
+      (r : _) -> Just r
+
 -- | Convert a one-based line/column position to a code-point index
 -- into the source text, if it is in bounds.
 posToIndex :: Text -> Pos -> Maybe Int
@@ -1233,6 +1392,15 @@ posToIndex source (Pos lineNo colNo)
             else
               let off = sum ((\l -> Text.length l + 1) <$> take (lineNo - 1) ls) + (colNo - 1)
                in if off < 0 || off > Text.length source then Nothing else Just off
+
+-- | The body of a bare pattern form: the verbatim body the
+-- parser stored in the pattern where it has one, or the body
+-- recovered from the source text spanned by its annotation
+-- (for patterns without a stored body).
+barePatternBody :: Text -> Ann -> Text -> Maybe Text
+barePatternBody source loc patBody
+  | not (Text.null patBody) = Just patBody
+  | otherwise = sliceDocBody source loc
 
 -- | Recover the verbatim body of a bare @{\{...}\}@ form from the
 -- source text spanned by its annotation, verifying the delimiters

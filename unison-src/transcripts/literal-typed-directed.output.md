@@ -4,7 +4,8 @@ A bare `{{...}}` form in a position with a known expected type selects
 the handler registered for that type in the type's namespace
 (`Text.mini` for `Text`). Explicit provider heads such as
 `$mini{{...}}` are no longer supported. A bare form with no known
-expected type keeps its existing `Doc` meaning.
+expected type defaults to the registered `Doc2` provider
+(loaded below; decision D11).
 
 ``` ucm :hide
 scratch/main> builtins.mergeio
@@ -32,6 +33,12 @@ Text.mini = cases
 ```
 
 ``` ucm :hide
+scratch/main> add
+```
+
+``` ucm :hide
+scratch/main> load unison-src/transcripts-using-base/doc-provider.u
+
 scratch/main> add
 ```
 

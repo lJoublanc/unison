@@ -148,14 +148,16 @@ formatFile implicitSyntax makePPEDForFile formattingWidth currentPath inputParse
       isInFormatRange ann
         && not (isUntypecheckedDoc trm)
 
-    -- The lexer converts '{{ .. }}' into 'syntax.docUntitledSection (..)', but the pretty
-    -- printer doesn't print it back as '{{ .. }}' unless it typechecks, so
-    -- we just don't format docs that have un-resolved 'docUntitledSection' symbols.
+    -- The lexer converts '{{ .. }}' into a bare literal sentinel
+    -- application ('literal.form'), but the pretty printer doesn't
+    -- print it back as '{{ .. }}' unless it has been expanded, so
+    -- we just don't format docs that have un-expanded 'literal.form'
+    -- symbols.
     isUntypecheckedDoc :: Term.Term Symbol Ann.Ann -> Bool
     isUntypecheckedDoc trm =
       ABT.freeVars trm
         & Set.map Var.nameStr
-        & Set.member "syntax.docUntitledSection"
+        & Set.member "literal.form"
     -- Does the given range overlap with the given annotation?
     annRangeOverlap :: Ann.Ann -> Range -> Bool
     annRangeOverlap a r =

@@ -5,6 +5,12 @@ while you are still writing them.
 
 ``` ucm :hide
 scratch/main> builtins.mergeio lib.builtins
+
+scratch/main> builtins.mergeio
+
+scratch/main> load unison-src/transcripts-using-base/doc-provider.u
+
+scratch/main> add
 ```
 
 ``` unison :hide

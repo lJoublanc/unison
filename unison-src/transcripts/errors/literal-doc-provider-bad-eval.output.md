@@ -23,29 +23,17 @@ badEvalDoc = {{value: @eval{1 +} end}}
 The transcript failed due to an error in the stanza above. The error is:
 
 ``` 
-I got confused here:
-
-
-
-I was surprised to find an end of input here.
-I was expecting one of these instead:
-
-* a field of the record being updated
-* bang
-* do
-* false
-* force
-* generalized literal
-* handle
-* if
-* let
-* newline or semicolon
-* quasiquote
-* quote
-* record section
-* splice
-* termLink
-* true
-* tuple
-* typeLink
+Literal expansion failed: {{...}}: could not parse spliced
+segment [13, 16) `1 +`: TrivialError 3 (Just (Tokens (Token
+{payload = Close, start = Pos {line = 1, column = 4}, end = Pos
+{line = 1, column = 4}} :| []))) (fromList [Label ('a' :| "
+field of the record being updated"),Label ('b' :| "ang"),Label
+('b' :| "are literal"),Label ('d' :| "o"),Label ('f' :|
+"alse"),Label ('f' :| "orce"),Label ('g' :| "eneralized
+literal"),Label ('h' :| "andle"),Label ('i' :| "f"),Label ('l'
+:| "et"),Label ('n' :| "ewline or semicolon"),Label ('q' :|
+"uasiquote"),Label ('q' :| "uote"),Label ('r' :| "ecord
+section"),Label ('s' :| "plice"),Label ('t' :| "ermLink"),Label
+('t' :| "rue"),Label ('t' :| "uple"),Label ('t' :| "ypeLink")])
+(at line 2, columns 29-32)
 ```
