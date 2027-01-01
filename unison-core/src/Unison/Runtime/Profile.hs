@@ -7,6 +7,8 @@ module Unison.Runtime.Profile
     Profile (..),
     SomeProfile (..),
     ProfileSpec (..),
+    KnownLimits (..),
+    defaultKnownLimits,
     emptyProfile,
     singlePath,
     addPath,
@@ -35,6 +37,33 @@ data SomeProfile = forall k. (Ord k) => SomeProf (Profile k)
 
 data ProfileSpec = NoProf | MiniProf | FullProf String
   deriving (Eq, Ord, Show)
+
+-- | How much an evaluation may run: fuel, counted in interpreter
+-- ticker checks (one per section entered, plus one per call, jump
+-- to a yielded function, and yield), and a wall-clock backstop in
+-- microseconds. The fuel bound is deterministic and independent
+-- of host load; the wall-clock bound exists for work the ticker
+-- does not count (primop and foreign-call internals, and
+-- constant pre-evaluation while loading code), and should be
+-- generous enough that it never decides an outcome the fuel bound
+-- would not decide the same way on a quiet machine. Native code
+-- never calls the ticker, so a fuel profiler refuses it outright
+-- (see @allowNative@ in the runtime) rather than relying on the
+-- wall clock to interrupt it.
+--
+-- A non-positive 'knownMicros' means no wall-clock backstop. A
+-- non-positive 'knownFuel' exhausts the fuel at the first ticker
+-- check.
+data KnownLimits = KnownLimits
+  { knownFuel :: !Int,
+    knownMicros :: !Int
+  }
+  deriving (Eq, Show)
+
+-- | The limits the runtime's specializer has always used for
+-- running known code ('Unison.Runtime.Machine.runKnown').
+defaultKnownLimits :: KnownLimits
+defaultKnownLimits = KnownLimits {knownFuel = 1000000, knownMicros = 200000}
 
 emptyProfile :: Profile k
 emptyProfile = Prof zero (ProfT M.empty) M.empty

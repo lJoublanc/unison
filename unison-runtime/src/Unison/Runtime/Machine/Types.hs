@@ -106,6 +106,15 @@ class RuntimeProfiler prof where
   startTicker :: prof -> IO (Ticker prof, IO ())
   checkTicker :: Ticker prof -> CombIx -> K -> IO ()
 
+  -- | Whether native (JIT-compiled) code may run under this
+  -- profiler. Native code never calls 'checkTicker', so a profiler
+  -- whose ticker enforces a limit (fuel) must refuse native code
+  -- and let the interpreter tick instead; every other profiler
+  -- allows it. The default keeps the ordinary and profiling
+  -- dispatch unchanged.
+  allowNative :: prof -> Bool
+  allowNative _ = True
+
 instance RuntimeProfiler () where
   data Ticker () = NilTick
   startTicker () = pure (NilTick, pure ())

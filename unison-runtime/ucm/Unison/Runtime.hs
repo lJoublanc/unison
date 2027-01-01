@@ -29,6 +29,14 @@ data Error
   | CompileExn CompileExn
   | RuntimeExn (Maybe (PrettyPrintEnv, Reference -> Reference, Val -> DecompResult Symbol)) RuntimeExn
   | RuntimePanic PrettyPrintEnv (Val -> DecompResult Symbol) RuntimePanic
+  | -- | A limits-parameterised evaluation exhausted its fuel
+  -- (@KnownLimits.knownFuel@). Only produced when the caller
+  -- supplied limits; unbounded evaluation never fails this way.
+    FuelExhausted
+  | -- | A limits-parameterised evaluation exceeded its wall-clock
+  -- backstop (@KnownLimits.knownMicros@), the bound for work the
+  -- fuel ticker does not count.
+    EvaluationTimedOut
 
 type Runtime = Rt.Runtime Error DecompError
 

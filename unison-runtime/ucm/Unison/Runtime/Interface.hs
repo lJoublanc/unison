@@ -28,7 +28,7 @@ where
 
 import Control.Concurrent.MVar (modifyMVar, newMVar, readMVar)
 import Control.Concurrent.STM as STM
-import Control.Exception (fromException, tryJust)
+import Control.Exception (fromException, throwIO, tryJust)
 import Control.Monad
 import Control.Monad.State.Strict
 import Data.Bitraversable (bitraverse)
@@ -42,6 +42,7 @@ import Data.Set qualified as Set
 import Data.Text (isPrefixOf)
 import Data.Text as Text (unpack)
 import System.FilePath
+import System.Timeout (timeout)
 import Unison.ABT qualified as ABT
 import Unison.Builtin qualified as Bltin
 import Unison.Builtin.Decls qualified as RF
@@ -87,8 +88,10 @@ import Unison.Runtime.MCode (CombIx (..), rewrittenLambdas)
 import Unison.Runtime.Machine
   ( ActiveThreads,
     CCache (..),
+    Fuel (..),
     IRPrinter (..),
     LoadedBatch (..),
+    OutOfFuel (..),
     Specializations,
     Tracer (..),
     apply0,
@@ -108,6 +111,7 @@ import Unison.Runtime.MetaCompile qualified as MetaC
 import Unison.Runtime.MetaDecompile qualified as MetaDecomp
 import Unison.Runtime.MetaTags qualified as TT
 import Unison.Runtime.Pattern
+import Unison.Runtime.Profile (KnownLimits (..))
 import Unison.Runtime.Profiling
 import Unison.Runtime.Stack
 import Unison.Runtime.Standalone
@@ -578,29 +582,56 @@ interpEvalDirect ::
   IO () ->
   IORef EvalCtx ->
   Maybe ProfileComm ->
+  Maybe KnownLimits ->
   CodeLookup Symbol IO () ->
   Maybe (CR.MetaCallbacks Symbol) ->
   PrettyPrintEnv ->
   Term Symbol ->
   IO (Either Error (Response DecompError, Term Symbol))
-interpEvalDirect activeThreads cleanupThreads ctxVar prof cl metaPut ppe tm =
-  catchErrors $ do
-    ctx0 <- readIORef ctxVar
-    -- Loading the batch pre-evaluates top-level constants
-    -- through the cache (preEvalTopLevelConstants) before
-    -- evalInContext installs the EvalCtx-aware callbacks, so
-    -- install the pure static callbacks first: pure primops
-    -- called from constants (literal.unparse and Meta.linkRef
-    -- in literal provider helpers) must already work there,
-    -- in sandboxed evaluations as well as ordinary ones.
-    let ctx = ctx0 {ccache = (ccache ctx0) {metaCallbacks = staticMetaCallbacks}}
-    (tyrs, tmrs) <- collectDeps cl tm
-    (ctx, _) <- loadDeps cl ppe ctx tyrs tmrs
-    (ctx, _, init) <- prepareEvaluation ppe tm ctx
-    initw <- refNumTm (ccache ctx) init
-    writeIORef ctxVar ctx
-    evalInContext ppe cl metaPut ctx prof activeThreads initw
-      `UnliftIO.finally` cleanupThreads
+interpEvalDirect activeThreads cleanupThreads ctxVar prof mlims cl metaPut ppe tm = do
+  -- With limits, the main evaluation runs under a fuel profiler
+  -- (installed by 'evalInContext') inside a wall-clock timeout;
+  -- fuel exhaustion and backstop expiry come back as distinct
+  -- 'Error' constructors. The timeout wraps the whole run,
+  -- including loading dependencies, because the load-time
+  -- pre-evaluation of top-level constants (in 'loadDeps') runs
+  -- under the cache's ordinary profiler and is not fuel-ticked:
+  -- the wall clock is its only bound. Native-compiled sections
+  -- are refused under the fuel profiler (see 'allowNative'), so
+  -- comb evaluation itself is always interpreter-ticked while
+  -- limits apply.
+  fuelRef <- case mlims of
+    Just lims -> Just <$> newIORef (knownFuel lims)
+    Nothing -> pure Nothing
+  let run = catchErrors $ do
+        ctx0 <- readIORef ctxVar
+        -- Loading the batch pre-evaluates top-level constants
+        -- through the cache (preEvalTopLevelConstants) before
+        -- evalInContext installs the EvalCtx-aware callbacks, so
+        -- install the pure static callbacks first: pure primops
+        -- called from constants (literal.unparse and Meta.linkRef
+        -- in literal provider helpers) must already work there,
+        -- in sandboxed evaluations as well as ordinary ones.
+        let ctx = ctx0 {ccache = (ccache ctx0) {metaCallbacks = staticMetaCallbacks}}
+        (tyrs, tmrs) <- collectDeps cl tm
+        (ctx, _) <- loadDeps cl ppe ctx tyrs tmrs
+        (ctx, _, init) <- prepareEvaluation ppe tm ctx
+        initw <- refNumTm (ccache ctx) init
+        writeIORef ctxVar ctx
+        evalInContext ppe cl metaPut ctx prof (Fuel <$> fuelRef) activeThreads initw
+          `UnliftIO.finally` cleanupThreads
+  outcome <-
+    UnliftIO.tryAny $ case mlims of
+      Just lims
+        | knownMicros lims > 0 -> timeout (knownMicros lims) run
+        | otherwise -> Just <$> run
+      Nothing -> Just <$> run
+  case outcome of
+    Left e
+      | Just OutOfFuel <- fromException e -> pure (Left FuelExhausted)
+      | otherwise -> throwIO e
+    Right Nothing -> pure (Left EvaluationTimedOut)
+    Right (Just r) -> pure r
 
 profileEval ::
   ActiveThreads ->
@@ -615,7 +646,7 @@ profileEval ::
 profileEval actThr cleanThr ctxVar cl metaPut ppe mout tm = do
   prof <- spawnProfiler
   result <-
-    interpEvalDirect actThr cleanThr ctxVar (Just prof) cl metaPut ppe tm
+    interpEvalDirect actThr cleanThr ctxVar (Just prof) Nothing cl metaPut ppe tm
   case result of
     Left err -> pure $ Left err
     Right (errs, tmr) -> case prof of
@@ -656,14 +687,21 @@ interpEval ::
   Maybe (CR.MetaCallbacks Symbol) ->
   PrettyPrintEnv ->
   ProfileSpec ->
+  Maybe KnownLimits ->
   Term Symbol ->
   IO (Either Error (Response DecompError, Term Symbol))
-interpEval actThr cleanThr ctxVar cl metaPut ppe spec tm = do
-  r <- case spec of
-    NoProf ->
-      interpEvalDirect actThr cleanThr ctxVar Nothing cl metaPut ppe tm
-    MiniProf -> profileEval actThr cleanThr ctxVar cl metaPut ppe Nothing tm
-    FullProf file -> profileEval actThr cleanThr ctxVar cl metaPut ppe (Just file) tm
+interpEval actThr cleanThr ctxVar cl metaPut ppe spec mlims tm = do
+  r <- case mlims of
+    -- Limits and profiling each need the machine's one ticker, so
+    -- they are alternatives; limits win if both are supplied (the
+    -- only limits caller, literal expansion, passes NoProf).
+    Just lims ->
+      interpEvalDirect actThr cleanThr ctxVar Nothing (Just lims) cl metaPut ppe tm
+    Nothing -> case spec of
+      NoProf ->
+        interpEvalDirect actThr cleanThr ctxVar Nothing Nothing cl metaPut ppe tm
+      MiniProf -> profileEval actThr cleanThr ctxVar cl metaPut ppe Nothing tm
+      FullProf file -> profileEval actThr cleanThr ctxVar cl metaPut ppe (Just file) tm
   -- nothing calls the runtime's `terminate`, so JIT statistics are printed here
   ctx <- readIORef ctxVar
   printJITStats (jit (ccache ctx))
@@ -1004,10 +1042,11 @@ evalInContext ::
   Maybe (CR.MetaCallbacks Symbol) ->
   EvalCtx ->
   Maybe ProfileComm ->
+  Maybe Fuel ->
   ActiveThreads ->
   Word64 ->
   IO (Either Error (Response DecompError, Term Symbol))
-evalInContext ppe cl metaPut ctx prof activeThreads w = do
+evalInContext ppe cl metaPut ctx prof mfuel activeThreads w = do
   r <- newIORef (boxedVal BlackHole)
   crs <- readTVarIO (combRefs $ ccache ctx)
   metaCtx <- newMVar ctx
@@ -1252,10 +1291,13 @@ evalInContext ppe cl metaPut ctx prof activeThreads w = do
           }
   outcome <-
     tryJust caught $
-      maybe
-        (apply0 (Just hook) (ccache ctx) {tracer = debugText, irPrinter, metaCallbacks = callbacks} activeThreads w)
-        (\pc -> apply0 (Just hook) (ccache ctx) {tracer = debugText, irPrinter, metaCallbacks = callbacks, profiler = pc} activeThreads w)
-        prof
+      case (prof, mfuel) of
+        (Just pc, _) ->
+          apply0 (Just hook) (ccache ctx) {tracer = debugText, irPrinter, metaCallbacks = callbacks, profiler = pc} activeThreads w
+        (_, Just fuel) ->
+          apply0 (Just hook) (ccache ctx) {tracer = debugText, irPrinter, metaCallbacks = callbacks, profiler = fuel} activeThreads w
+        _ ->
+          apply0 (Just hook) (ccache ctx) {tracer = debugText, irPrinter, metaCallbacks = callbacks} activeThreads w
   specs <- readTVarIO (specializations (ccache ctx))
   let decom = decompileCtx specs crs ctx
   case outcome of
@@ -1670,3 +1712,19 @@ prettyError issueFn = \case
     where
       panicIcon = "💥🤯💥"
       render (errs, tm) = ["", P.indentN 2 $ pretty ppe tm, tabulateErrors errs]
+  FuelExhausted ->
+    pure . P.callout panicIcon . P.lines $
+      [ P.wrap "The program halted because it ran out of fuel:",
+        "",
+        P.wrap "The evaluation that produced this error was run under fuel limits (KnownLimits); the code being run did not terminate within its fuel budget."
+      ]
+    where
+      panicIcon = "💥🤯💥"
+  EvaluationTimedOut ->
+    pure . P.callout panicIcon . P.lines $
+      [ P.wrap "The program halted because it exceeded its time limit:",
+        "",
+        P.wrap "The evaluation that produced this error was run under KnownLimits; its wall-clock backstop expired before it finished."
+      ]
+    where
+      panicIcon = "💥🤯💥"

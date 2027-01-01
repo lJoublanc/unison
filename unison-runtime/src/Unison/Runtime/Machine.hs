@@ -34,6 +34,8 @@ module Unison.Runtime.Machine
     refNumsTy,
     reifyValue,
     runKnown,
+    Fuel (..),
+    OutOfFuel (..),
     stateBuiltin,
     KnownLimits (..),
     defaultKnownLimits,
@@ -151,6 +153,7 @@ import Unison.Runtime.Machine.Types qualified as Types
 import Unison.Runtime.Optimizations (Optimization (LoopFunctions), optimizationSetting)
 import Unison.Runtime.PrimitiveArray qualified as NumArr
 import Unison.Runtime.PrimitiveArray.Lambda qualified as Lambda
+import Unison.Runtime.Profile (KnownLimits (..), defaultKnownLimits)
 import Unison.Runtime.Profiling
 import Unison.Runtime.Referenced
 import Unison.Runtime.Stack
@@ -1252,9 +1255,12 @@ enter ::
 enter !yld env henv !activeThreads !stk !k !cref !sck !args = \case
   (RComb (Comb (LamI a f entry cell) _)) -> do
     native <- readNativeEntry cell
-    if native == nullPtr
+    -- Under a fuel profiler native code is refused (it never
+    -- ticks); interpret, without counting toward a compile that
+    -- could not be entered anyway.
+    if native == nullPtr || not (allowNative (profiler env))
       then do
-        countInterpreted env cref cell
+        when (native == nullPtr) $ countInterpreted env cref cell
         -- check for stack check _skip_
         stk <- if sck then pure stk else ensure stk f
         stk <- moveArgs stk args
@@ -1532,9 +1538,9 @@ apply !yld env henv !activeThreads !stk !k !ck !args !val =
               stk <- dumpSeg stk seg A
               stk <- acceptArgs stk a
               native <- readNativeEntry cell
-              if native == nullPtr || "apply" `elem` JIT.disabled (jitConfig (jit env))
+              if native == nullPtr || not (allowNative (profiler env)) || "apply" `elem` JIT.disabled (jitConfig (jit env))
                 then do
-                  countInterpreted env cix cell
+                  when (native == nullPtr) $ countInterpreted env cix cell
                   eval yld env henv activeThreads stk k cix entry
                 else do
                   when (jitTracing (jit env)) $
@@ -1903,7 +1909,9 @@ yield !yld env henv0 !activeThreads !stk = leap
       stk <- ensure stk f
       -- The Let body may have native code (the re-entry point).
       native <- readNativeEntry cell
-      if native == nullPtr
+      if not (allowNative (profiler env))
+        then eval yld env henv0 activeThreads stk k cix nx
+        else if native == nullPtr
         then do
           countReentry env cell
           -- eager mode serves the request on the spot: enter the body now
@@ -2955,20 +2963,19 @@ instance RuntimeProfiler Fuel where
     n <- readIORef r
     if n <= 0 then throwIO OutOfFuel else writeIORef r $! n - 1
   {-# INLINE checkTicker #-}
-
--- | How much known code may run: calls (the fuel) and microseconds.
-data KnownLimits = KnownLimits
-  { knownFuel :: !Int,
-    knownMicros :: !Int
-  }
+  -- Native code never ticks, so under a fuel budget it must not
+  -- run at all: the interpreter's ticker is the fuel budget's only
+  -- enforcement, and a native loop would otherwise run until the
+  -- wall-clock backstop (whose async exception cannot even be
+  -- delivered inside a native call). This is also what
+  -- 'runKnown' relies on: known code runs on the interpreter.
+  allowNative _ = False
+  {-# INLINE allowNative #-}
 
 -- | The stack a run of known code starts with, in slots besides its
 -- arguments.
 knownStackSlots :: Int
 knownStackSlots = 32
-
-defaultKnownLimits :: KnownLimits
-defaultKnownLimits = KnownLimits {knownFuel = 1000000, knownMicros = 200000}
 
 -- | A known function applied to known arguments, run now on the
 -- interpreter, or Nothing when that can't be done safely: the code could

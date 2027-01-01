@@ -411,366 +411,47 @@ para line lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolo
   test1 : Doc2
   test1 =
     use List take
-    docUntitledSection
-      [ docParagraph
-          [ docWord "The"
-          , docWord "internal"
-          , docWord "logic"
-          , docWord "starts"
-          , docWord "to"
-          , docWord "get"
-          , docWord "hairy"
-          , docWord "when"
-          , docWord "you"
-          , docWord "use"
-          , docWord "the"
-          , docWord "reference"
-          , docWord "features,"
-          , docWord "for"
-          , docWord "example"
-          , docWord "referencing"
-          , docWord "a"
-          , docWord "name"
-          , docWord "like"
-          , docGroup
-              (docJoin
-                [ docLink (docEmbedTermLink do take)
-                , docWord "."
-                ])
-          , docWord "Internally,"
-          , docWord "the"
-          , docWord "text"
-          , docWord "between"
-          , docWord "each"
-          , docWord "such"
-          , docWord "usage"
-          , docWord "is"
-          , docWord "its"
-          , docWord "own"
-          , docWord "blob"
-          , docWord "(blob"
-          , docWord "ends"
-          , docWord "here"
-          , docWord "-->"
-          , docGroup
-              (docJoin
-                [ docLink (docEmbedTermLink do take)
-                , docWord "),"
-                ])
-          , docWord "so"
-          , docWord "paragraph"
-          , docWord "reflow"
-          , docWord "has"
-          , docWord "to"
-          , docWord "be"
-          , docWord "aware"
-          , docWord "of"
-          , docWord "multiple"
-          , docWord "blobs"
-          , docWord "to"
-          , docWord "do"
-          , docWord "paragraph"
-          , docWord "reflow"
-          , docWord "(or,"
-          , docWord "more"
-          , docWord "accurately,"
-          , docWord "to"
-          , docWord "do"
-          , docWord "the"
-          , docWord "normalization"
-          , docWord "step"
-          , docWord "where"
-          , docWord "newlines"
-          , docWord "with"
-          , docWord "a"
-          , docWord "paragraph"
-          , docWord "are"
-          , docWord "removed.)"
-          ]
-      , docParagraph
-          [ docWord "Para"
-          , docWord "to"
-          , docWord "reflow:"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "ending"
-          , docWord "in"
-          , docWord "ref"
-          , docLink (docEmbedTermLink do take)
-          ]
-      , docParagraph
-          [ docLink (docEmbedTermLink do take)
-          , docWord "starting"
-          , docWord "para"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor."
-          ]
-      , docParagraph
-          [ docWord "Middle"
-          , docWord "of"
-          , docWord "para:"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docLink (docEmbedTermLink do take)
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor."
-          ]
-      , docBulletedList
-          [ docColumn
-              [ docParagraph
-                  [ docWord "non-para"
-                  , docWord "line"
-                  , docWord "({List.take})"
-                  , docWord "with"
-                  , docWord "ref"
-                  , docLink (docEmbedTermLink do take)
-                  ]
-              ]
-          ]
-      , docParagraph
-          [ docWord "Another"
-          , docWord "non-para"
-          , docWord "line"
-          ]
-      , docParagraph
-          [ docLink (docEmbedTermLink do take)
-          , docWord "starting"
-          , docWord "non-para"
-          , docWord "line"
-          ]
-      , docBulletedList
-          [ docColumn
-              [ docParagraph
-                  [ docWord "non-para"
-                  , docWord "line"
-                  , docWord "with"
-                  , docWord "ref"
-                  , docLink (docEmbedTermLink do take)
-                  ]
-              ]
-          ]
-      , docParagraph
-          [ docWord "before"
-          , docWord "a"
-          , docWord "para-line"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor."
-          ]
-      , docBulletedList
-          [ docColumn
-              [ docParagraph
-                  [ docWord "non-para"
-                  , docWord "line"
-                  , docWord "followed"
-                  , docWord "by"
-                  , docWord "a"
-                  , docWord "para"
-                  , docWord "line"
-                  , docWord "starting"
-                  , docWord "with"
-                  , docWord "ref"
-                  ]
-              ]
-          ]
-      , docParagraph
-          [ docLink (docEmbedTermLink do take)
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor."
-          ]
-      , docParagraph
-          [ docWord "a"
-          , docWord "para-line"
-          , docWord "ending"
-          , docWord "with"
-          , docWord "ref"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docLink (docEmbedTermLink do take)
-          ]
-      , docBulletedList
-          [ docColumn
-              [ docParagraph
-                  [docWord "non-para", docWord "line"]
-              ]
-          ]
-      , docParagraph
-          [ docWord "para"
-          , docWord "line"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          , docWord "lorem"
-          , docWord "ipsum"
-          , docWord "dolor"
-          ]
-      , docParagraph
-          [ docLink (docEmbedTermLink do take)
-          , docWord "followed"
-          , docWord "by"
-          , docWord "non-para"
-          , docWord "line"
-          , docWord "starting"
-          , docWord "with"
-          , docWord "ref."
-          ]
-      , docParagraph
-          [docSignature [docEmbedSignatureLink do take]]
-      , docParagraph
-          [ docSource
-              [docSourceElement (docEmbedTermLink do foo) []]
-          ]
-      , docParagraph [docEvalInline do expr]
-      , docParagraph [docTransclude doc1]
-      , docParagraph
-          [ docWord "--"
-          , docWord "note"
-          , docWord "the"
-          , docWord "leading"
-          , docWord "space"
-          , docWord "below"
-          ]
-      , docParagraph
-          [docSignature [docEmbedSignatureLink do take]]
-      ]
+    {{The internal logic starts to get hairy when you use the reference features, for example referencing a name like {List.take}. Internally, the text between each such usage is its own blob (blob ends here --> {List.take}), so paragraph reflow has to be aware of multiple blobs to do paragraph reflow (or, more accurately, to do the normalization step where newlines with a paragraph are removed.)
+    
+    Para to reflow: lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor ending in ref {List.take}
+    
+    {List.take} starting para lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor.
+    
+    Middle of para: lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor {List.take} lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor.
+    
+    * non-para line ({List.take}) with ref {List.take}
+    
+    Another non-para line
+    
+    {List.take} starting non-para line
+    
+    * non-para line with ref {List.take}
+    
+    before a para-line lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor.
+    
+    * non-para line followed by a para line starting with ref
+    
+    {List.take} lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor.
+    
+    a para-line ending with ref lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor {List.take}
+    
+    * non-para line
+    
+    para line lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor
+    
+    {List.take} followed by non-para line starting with ref.
+    
+        @signature{List.take}
+    
+        @source{foo}
+    
+    @eval{expr}
+    
+    {{doc1}}
+    
+    -- note the leading space below
+    
+        @signature{List.take}}}
 ```
 
 ``` unison

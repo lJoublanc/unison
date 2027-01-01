@@ -16,6 +16,7 @@ import Unison.Prelude
 import Unison.PrettyPrintEnv qualified as PPE
 import Unison.Reference (Reference)
 import Unison.Reference qualified as Reference
+import Unison.Runtime.Profile (KnownLimits)
 import Unison.Term qualified as Term
 import Unison.Type (Type)
 import Unison.UnisonFile (TypecheckedUnisonFile)
@@ -95,6 +96,14 @@ data Runtime e e' v = Runtime
       Maybe (MetaCallbacks v) ->
       PPE.PrettyPrintEnv ->
       ProfileSpec ->
+      -- | Evaluation limits for this run: 'Nothing' runs unbounded, as
+      -- ordinary watch evaluation always has. Literal expansion
+      -- passes its 'KnownLimits' policy here so a divergent handler
+      -- fails with a fuel (or wall-clock backstop) error instead of
+      -- hanging (issue #22). Profiling and limits are alternatives:
+      -- the runtime runs at most one ticker, so limits take
+      -- precedence over a profiling spec if both are supplied.
+      Maybe KnownLimits ->
       Term v ->
       IO (Either e (Response e', Term v)),
     compileTo ::
@@ -151,7 +160,23 @@ evaluateWatches ::
   Runtime e e' v ->
   TypecheckedUnisonFile v a ->
   IO (WatchResults e e' v a)
-evaluateWatches code metaPut ppe prof evaluationCache rt tuf = do
+evaluateWatches = evaluateWatchesWithLimits Nothing
+
+-- | 'evaluateWatches' under explicit evaluation limits; 'Nothing'
+-- is the unbounded behaviour every pre-existing caller relies on.
+evaluateWatchesWithLimits ::
+  forall e e' v a.
+  (Var v) =>
+  Maybe KnownLimits ->
+  CL.CodeLookup v IO a ->
+  Maybe (MetaCallbacks v) ->
+  PPE.PrettyPrintEnv ->
+  ProfileSpec ->
+  (Reference.Id -> IO (Maybe (Term v))) ->
+  Runtime e e' v ->
+  TypecheckedUnisonFile v a ->
+  IO (WatchResults e e' v a)
+evaluateWatchesWithLimits mlims code metaPut ppe prof evaluationCache rt tuf = do
   -- 1. compute hashes for everything in the file
   let m :: Map v (Reference.Id, Term.Term v a)
       m = fmap (\(_a, id, _wk, tm, _tp) -> (id, tm)) (UF.hashTermsId tuf)
@@ -185,7 +210,7 @@ evaluateWatches code metaPut ppe prof evaluationCache rt tuf = do
       cl = void (CL.fromTypecheckedUnisonFile tuf) <> void code
   -- 4. evaluate it and get all the results out of the tuple, then
   -- create the result Map
-  out <- evaluate rt cl metaPut ppe prof bigOl'LetRec
+  out <- evaluate rt cl metaPut ppe prof mlims bigOl'LetRec
   case out of
     Right (errs, out) -> do
       let (bindings, results) = case out of
@@ -227,7 +252,22 @@ evaluateTerm' ::
   Runtime e e' v ->
   Term.Term v a ->
   IO (Either e (Response e', Term v))
-evaluateTerm' codeLookup metaPut cache ppe prof rt tm = do
+evaluateTerm' codeLookup metaPut cache ppe prof rt tm =
+  evaluateTermWithLimits' Nothing codeLookup metaPut cache ppe prof rt tm
+
+-- | 'evaluateTerm'' under explicit evaluation limits.
+evaluateTermWithLimits' ::
+  (Var v, Monoid a) =>
+  Maybe KnownLimits ->
+  CL.CodeLookup v IO a ->
+  Maybe (MetaCallbacks v) ->
+  (Reference.Id -> IO (Maybe (Term v))) ->
+  PPE.PrettyPrintEnv ->
+  ProfileSpec ->
+  Runtime e e' v ->
+  Term.Term v a ->
+  IO (Either e (Response e', Term v))
+evaluateTermWithLimits' mlims codeLookup metaPut cache ppe prof rt tm = do
   result <- cache (Hashing.hashClosedTerm tm)
   case result of
     Just r -> pure (Right (EmptyResponse, r))
@@ -238,7 +278,7 @@ evaluateTerm' codeLookup metaPut cache ppe prof rt tm = do
               mempty
               mempty
               [(WK.RegularWatch, [(Var.nameds "result", mempty, tm, mempty <$> mainType rt)])]
-      r <- evaluateWatches (void codeLookup) metaPut ppe prof cache rt (void tuf)
+      r <- evaluateWatchesWithLimits mlims (void codeLookup) metaPut ppe prof cache rt (void tuf)
       pure $
         r <&> \(_, errs, map) ->
           case Map.elems map of
@@ -253,4 +293,21 @@ evaluateTerm ::
   Runtime e e' v ->
   Term.Term v a ->
   IO (Either e (Response e', Term v))
-evaluateTerm codeLookup = evaluateTerm' codeLookup Nothing noCache
+evaluateTerm codeLookup = evaluateTermWithLimits Nothing codeLookup
+
+-- | 'evaluateTerm' under explicit evaluation limits: the limits-
+-- parameterised entry point literal expansion uses to run handler
+-- and formatter evaluations under its 'KnownLimits' policy
+-- (issue #22). 'evaluateTerm' above is this function with
+-- 'Nothing', i.e. with the unbounded defaults every other caller
+-- has always had, so their behaviour is unchanged.
+evaluateTermWithLimits ::
+  (Var v, Monoid a) =>
+  Maybe KnownLimits ->
+  CL.CodeLookup v IO a ->
+  PPE.PrettyPrintEnv ->
+  ProfileSpec ->
+  Runtime e e' v ->
+  Term.Term v a ->
+  IO (Either e (Response e', Term v))
+evaluateTermWithLimits mlims codeLookup = evaluateTermWithLimits' mlims codeLookup Nothing noCache

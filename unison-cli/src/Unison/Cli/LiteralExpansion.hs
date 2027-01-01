@@ -13,12 +13,10 @@ module Unison.Cli.LiteralExpansion
   )
 where
 
-import Control.Concurrent (threadDelay)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text qualified as Text
-import UnliftIO (race)
 import Unison.ABT qualified as ABT
 import Unison.Cli.Monad (Env (..))
 import Unison.Codebase qualified as Codebase
@@ -47,7 +45,8 @@ import Unison.Reference (Reference)
 import Unison.Reference qualified as Reference
 import Unison.Referent (Referent)
 import Unison.Referent qualified as Referent
-import Unison.Runtime (Runtime)
+import Unison.Runtime (Error (..), Runtime)
+import Unison.Runtime.Profile (KnownLimits (..))
 import Unison.Runtime.Interface qualified as RuntimeInterface
 import Unison.Runtime.IOSource qualified as IOI
 import Unison.Runtime.MetaSource qualified as MetaSource
@@ -379,35 +378,60 @@ evaluateHandler lenv termRef declaredTy body = do
     Left err -> Left err
     Right proto -> Right (proto, declaredTy)
 
--- | Wall-clock budget for one literal-executor evaluation
+-- | The 'KnownLimits' policy for one literal-executor evaluation
 -- (handler request, formatter request, or @$unison@ construction
--- term), in microseconds. Generous on purpose: providers are
--- ordinary parsers that finish in milliseconds, and the bound
--- exists only so a nonterminating handler fails promptly with
--- an expansion error instead of hanging elaboration (issue #10,
--- Q23/Q66). Enforcement is by racing the evaluation against a
--- timer and cancelling the loser, since the runtime's top-level
--- watch evaluation path does not thread `KnownLimits` fuel
--- through `Runtime.evaluateTerm`.
-literalEvalTimeoutMicros :: Int
-literalEvalTimeoutMicros = 10000000
+-- term): fuel is the primary bound, and the wall-clock component
+-- is a generous backstop only (issue #22, decisions Q23/Q66).
+--
+-- Fuel is counted by the interpreter's ticker in section entries
+-- (plus calls and yields), so the fuel a given request consumes
+-- does not depend on host load; sizing the bound from the largest
+-- measured consumption makes a request that finishes within its
+-- fuel finish regardless of load, which the previous
+-- executor-local 10-second wall-clock race (issue #10) could not
+-- promise: under load it intermittently cut off the largest
+-- converted document mid-format and lost its round-trip marker.
+-- Measured on the converted corpus (phase 5.5 report), the
+-- largest single-request consumptions are the @doc-formatting@
+-- @test1@ document's parse (6,220,996 ticks for its 1,951-character
+-- body) and reparse of its formatted form (6,188,565), followed
+-- by @doc2@'s @fulldoc@ reparse (3,237,008) and parse (2,670,999);
+-- format requests for these documents consume only about 73,000
+-- ticks. The fuel bound above is about 3.2 times the largest
+-- measured consumption. The backstop exists for work the ticker
+-- does not count (primop and foreign-call internals, and
+-- constant pre-evaluation while loading code into the runtime
+-- cache; see "Unison.Runtime.Profile"): native-compiled
+-- sections never tick, so a fuel profiler refuses native code
+-- outright and interprets instead. The backstop is sized
+-- generously at twelve times the old 10-second bound so that it
+-- does not reintroduce load sensitivity of its own.
+literalKnownLimits :: KnownLimits
+literalKnownLimits =
+  KnownLimits
+    { knownFuel = 20000000,
+      knownMicros = 120000000
+    }
 
 -- | Evaluate a term with the sandboxed runtime under
--- 'literalEvalTimeoutMicros', returning the decompiled result
--- term or a failure message. Timeout surfaces as an ordinary
--- failure so expansion reports it at the literal form.
+-- 'literalKnownLimits', returning the decompiled result term or
+-- a failure message. Fuel exhaustion and wall-clock backstop
+-- exhaustion are reported distinctly, as ordinary expansion
+-- failures, so expansion attributes them to the literal form
+-- being evaluated.
 boundedEvaluate :: LiteralEnv -> Term Symbol () -> IO (Either ExpansionError (Term Symbol ()))
 boundedEvaluate lenv tm = do
   let codeLookup = const () <$> Exec.codebaseToCodeLookup lenv.leCodebase
-      action = Runtime.evaluateTerm codeLookup PPE.empty NoProf lenv.leSandboxedRuntime tm
-      timer = threadDelay literalEvalTimeoutMicros
-  raced <- race timer action
-  case raced of
-    Left () ->
-      pure (Left $ plainErr $ "notation evaluation exceeded the time limit; the handler may not terminate")
-    Right (Left err) ->
+      action = Runtime.evaluateTermWithLimits (Just literalKnownLimits) codeLookup PPE.empty NoProf lenv.leSandboxedRuntime tm
+  result <- action
+  case result of
+    Left FuelExhausted ->
+      pure (Left $ plainErr $ "notation evaluation ran out of fuel; the handler may not terminate")
+    Left EvaluationTimedOut ->
+      pure (Left $ plainErr $ "notation evaluation exceeded the wall-clock time limit; the handler may not terminate")
+    Left err ->
       pure (Left (plainErr (Pretty.toANSI 80 (runIdentity (RuntimeInterface.prettyError (const (pure mempty)) err)))))
-    Right (Right (_response, resultTerm)) -> pure (Right resultTerm)
+    Right (_response, resultTerm) -> pure (Right resultTerm)
 
 -- | Evaluate `handle handler (request Literal.<ctor> arg)` with
 -- the sandboxed runtime, returning the decompiled result term.
