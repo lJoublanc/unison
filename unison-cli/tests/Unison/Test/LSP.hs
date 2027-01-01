@@ -5,6 +5,7 @@ module Unison.Test.LSP (test) where
 
 import Control.Monad.Reader
 import Crypto.Random qualified as Random
+import Data.Foldable qualified as Foldable
 import Data.List.Extra (firstJust)
 import Data.Map.Strict qualified as Map
 import Data.String.Here.Uninterpolated (here)
@@ -18,7 +19,10 @@ import System.IO.Temp qualified as Temp
 import U.Codebase.Config qualified as Config
 import U.Codebase.Sqlite.Queries qualified as Q
 import Unison.ABT qualified as ABT
+import Unison.Builtin qualified as Builtin
 import Unison.Builtin.Decls (unitRef)
+import Unison.Builtin.Terms qualified as BuiltinTerms
+import Unison.Cli.LiteralExpansion (LiteralEnv (..), runLiteralExpansionFor)
 import Unison.Cli.TypeCheck qualified as Typecheck
 import Unison.Codebase (Codebase)
 import Unison.Codebase qualified as Codebase
@@ -47,13 +51,20 @@ import Unison.PrettyPrintEnv qualified as PPE
 import Unison.PrettyPrintEnv.Names qualified as PPE
 import Unison.PrettyPrintEnvDecl qualified as PPED
 import Unison.Reference qualified as Reference
+import Unison.Referent qualified as Referent
 import Unison.Result qualified as Result
+import Unison.Runtime.Interface qualified as RTI
+import Unison.Runtime.IOSource qualified as IOSource
+import Unison.Runtime.JIT qualified as JIT
+import Unison.Runtime.MetaSource qualified as MetaSource
 import Unison.Symbol (Symbol)
 import Unison.Syntax.Name qualified as Name
 import Unison.Syntax.Parser qualified as Parser
 import Unison.Term qualified as Term
 import Unison.Type qualified as Type
 import Unison.UnisonFile qualified as UF
+import Unison.Var qualified as Var
+import Unison.UnisonFile.Names qualified as UFNames
 import Unison.Util.Monoid (foldMapM)
 import Unison.Util.Recursion
 import UnliftIO qualified
@@ -84,6 +95,7 @@ test = do
       [ unusedBindingLocations,
         typeMismatchLocations
       ]
+  scope "literal-expansion" literalExpansionTests
   scope "hover" $
     tests
       [ localBindingHoverTest
@@ -118,32 +130,212 @@ hashQualifyShadowedTest = do
   expectEqual (Just (HQ'.fromName (Name.unsafeParseText "Kind2"))) (PPE.types ppe (Reference.Builtin "kind"))
 
 runTestLsp :: TestLsp a -> Test a
-runTestLsp action = do
-  withTestCodebase \codebase -> do
-    projPath <- Codebase.runTransaction codebase $ do
-      Codebase.expectCurrentProjectPath
-    checkedFilesVar <- UnliftIO.newTVarIO mempty
-    lastTouchedFileVar <- UnliftIO.newTVarIO Nothing
+runTestLsp = runTestLspWithCache (pure mempty)
 
-    vfsVar <- UnliftIO.newMVar VFS.emptyVFS
-    let env =
-          ULSP.Env
-            { lspContext = error "test runner is missing lspContext",
-              codebase,
-              lastTouchedFileVar,
-              currentNamesCache = pure mempty,
-              ppedCache = pure PPED.empty,
-              nameSearchCache = error "test runner is missing nameSearchCache",
-              currentProjectPathCache = pure projPath,
-              vfsVar,
-              runtime = error "test runner is missing runtime",
-              checkedFilesVar,
-              dirtyFilesVar = error "test runner is missing dirtyFilesVar",
-              cancellationMapVar = error "test runner is missing cancellationMapVar",
-              completionsVar = error "test runner is missing completionsVar",
-              scope = error "test runner is missing scope"
-            }
-    runReaderT (unTestLsp action) env
+-- | Like 'runTestLsp', but the current-names cache is read from
+-- the supplied action on each use, so a test can install names
+-- (for example a literal-expansion provider added to the
+-- codebase) before analysing a buffer.
+runTestLspWithCache :: IO Names -> TestLsp a -> Test a
+runTestLspWithCache currentNamesCache action = do
+  withTestCodebase \codebase -> do
+    jit <- liftIO (JIT.newJIT =<< JIT.readConfig)
+    RTI.withRuntime jit True RTI.OneOff \sandboxedRuntime -> do
+        projPath <- Codebase.runTransaction codebase Codebase.expectCurrentProjectPath
+        checkedFilesVar <- UnliftIO.newTVarIO mempty
+        lastTouchedFileVar <- UnliftIO.newTVarIO Nothing
+        vfsVar <- UnliftIO.newMVar VFS.emptyVFS
+        let env =
+              ULSP.Env
+                { lspContext = error "test runner is missing lspContext",
+                  codebase,
+                  lastTouchedFileVar,
+                  currentNamesCache,
+                  ppedCache = pure PPED.empty,
+                  nameSearchCache = error "test runner is missing nameSearchCache",
+                  currentProjectPathCache = pure projPath,
+                  vfsVar,
+                  runtime = error "test runner is missing runtime",
+                  sandboxedRuntime,
+                  checkedFilesVar,
+                  dirtyFilesVar = error "test runner is missing dirtyFilesVar",
+                  cancellationMapVar = error "test runner is missing cancellationMapVar",
+                  completionsVar = error "test runner is missing completionsVar",
+                  scope = error "test runner is missing scope"
+                }
+        runReaderT (unTestLsp action) env
+
+-- | Literal expansion on the LSP file-analysis path (issue #11,
+-- Doc migration phase 5): a toy `Doc2` provider is added to the
+-- test codebase, then buffers are analysed with
+-- `checkFileContents` directly (no CLI load/add of the buffer).
+-- The toy handler claims the whole body as a `Text` segment and
+-- wraps it in `Doc2.Word`, so a bare `Doc2` form expands to a
+-- constructor application the built-in parser would not produce,
+-- and a malformed segment fails segment-attributed parsing.
+literalExpansionTests :: Test ()
+literalExpansionTests = do
+  namesRef <- io (UnliftIO.newIORef mempty)
+  (good, bad) <- runTestLspWithCache (UnliftIO.readIORef namesRef) do
+    cb <- asks ULSP.codebase
+    sb <- asks ULSP.sandboxedRuntime
+    providerNames <- liftIO (installToyDocProvider cb sb)
+    liftIO (UnliftIO.writeIORef namesRef (providerNames `Names.shadowing` testBuiltinNames))
+    let check src = runMaybeT (FileAnalysis.checkFileContents (LSP.Uri "file:///lit.u") "lit.u" 1 src)
+        diagsOf fa = Foldable.concat (Foldable.toList (ULSP.diagnostics fa))
+        wordTermsIn tf = case tf >>= (\tf' -> Map.lookup (Var.named "doc") (UF.hashTermsId tf')) of
+          Just (_, _, _, tm, _) ->
+            [ (show cr, txt)
+            | t <- tm : ABT.subterms tm,
+              Term.App' (Term.Constructor' cr) arg <- [t],
+              Term.Text' txt <- [case arg of Term.Ann' inner _ -> inner; _ -> arg]
+            ]
+          Nothing -> []
+    mayGood <- check toyGoodBuffer
+    mayBad <- check toyBadBuffer
+    let goodObs = case mayGood of
+          Nothing -> (False, ["no analysis"], [])
+          Just fa -> (isJust (ULSP.typecheckedFile fa), (\d -> d ^. LSP.message) <$> diagsOf fa, wordTermsIn (ULSP.typecheckedFile fa))
+        badObs = case mayBad of
+          Nothing -> (False, [])
+          Just fa -> (isJust (ULSP.typecheckedFile fa), (\d -> (d ^. LSP.range, d ^. LSP.message)) <$> diagsOf fa)
+    pure (goodObs, badObs)
+  expectEqual (True, [], [(show (ConstructorReference IOSource.doc2Ref IOSource.doc2WordId), "hello")]) good
+  case bad of
+    (True, [(range, msg)]) -> do
+      expectEqual (LSP.Range (LSP.Position 1 11) (LSP.Position 1 14)) range
+      expectEqual True ("could not parse spliced segment" `Text.isInfixOf` msg)
+    _ -> crash ("unexpected bad-buffer analysis: " ++ show bad)
+
+-- | The names a mergeio-populated namespace provides (builtin
+-- terms plus the IOSource and meta definitions), mirroring
+-- `builtins.mergeio` in `HandleInput`.
+testBuiltinNames :: Names
+testBuiltinNames =
+  Builtin.names
+    <> UFNames.typecheckedToNames IOSource.typecheckedFile'
+    <> Names.prefix0 (Name.unsafeParseText "meta") (UFNames.typecheckedToNames MetaSource.typecheckedFile)
+
+toyGoodBuffer :: Text
+toyGoodBuffer =
+  [here|
+doc : Doc2
+doc = {{"hello"}}
+
+greetingQ : meta.Term meta.TermF
+greetingQ = $unison{{ "hello" }}
+|]
+
+-- | The malformed segment `1 +` occupies columns 12-14 (1-based)
+-- on line 2, i.e. LSP range line 1, characters 11-14.
+toyBadBuffer :: Text
+toyBadBuffer =
+  [here|
+badDoc : Doc2
+badDoc = {{1 +}}
+
+good : Nat
+good = 42
+|]
+
+toyProviderSrc :: Text
+toyProviderSrc =
+  [here|
+toyEmpty : Set meta.Name
+toyEmpty = Set.Set Map.Tip
+
+toyRefTy : Text -> meta.Term meta.TypeF
+toyRefTy name =
+  meta.Term.Term toyEmpty
+    (meta.ABT.Tm (meta.TypeF.Ref (meta.Reference.ReferenceBuiltin name)))
+
+toySplice : Nat -> Nat -> meta.Term meta.TypeF -> meta.Term meta.TermF
+toySplice start end expected =
+  $unison{{ $spliced{{meta.literal.Segment.literal.Segment start end, expected}} }}
+
+toyLength : [Char] -> Nat
+toyLength xs =
+  match xs with
+    [] -> 0
+    _ +: rest -> 1 Nat.+ toyLength rest
+
+toyWordProto : Nat -> meta.Term meta.TermF
+toyWordProto len = $unison{{ Doc2.Word {{toySplice 0 len (toyRefTy "Text")}} }}
+
+Doc2.toy : Request {abilities.Literal Doc2} a -> {Exception} a
+Doc2.toy = cases
+  { abilities.Literal.parseExpression body -> k } ->
+    handle (k (toyWordProto (toyLength (Text.toCharList body)))) with Doc2.toy
+  { abilities.Literal.formatExpression _term -> k } ->
+    handle (k Pretty.empty) with Doc2.toy
+  { abilities.Literal.parsePattern _body -> k } ->
+    handle (k meta.Pattern.PUnbound) with Doc2.toy
+  { abilities.Literal.formatPattern _pat -> k } ->
+    handle (k Pretty.empty) with Doc2.toy
+  { a } -> a
+|]
+
+-- | Parse, expand, typecheck, and store the toy provider in the
+-- codebase (the same steps a CLI `load`/`add` of the provider
+-- file performs on the load path), returning names that register
+-- its handler for bare `Doc2` forms.
+installToyDocProvider :: Codebase IO Symbol Ann -> RTI.Runtime Symbol -> IO Names
+installToyDocProvider cb sbRuntime = do
+  uniqueName <- Parser.uniqueBase32Namegen <$> Random.getSystemDRG
+  let penvTx =
+        Parser.ParsingEnv
+          { Parser.uniqueNames = uniqueName,
+            Parser.uniqueTypeGuid = \_ -> pure Nothing,
+            Parser.names = testBuiltinNames,
+            Parser.maybeNamespace = Nothing,
+            Parser.insideQuote = False,
+            Parser.localNamespacePrefixedTypesAndConstructors = mempty,
+            Parser.allowImplicitSyntax = False
+          }
+      penvIO =
+        Parser.ParsingEnv
+          { Parser.uniqueNames = uniqueName,
+            Parser.uniqueTypeGuid = \_ -> pure Nothing,
+            Parser.names = testBuiltinNames,
+            Parser.maybeNamespace = Nothing,
+            Parser.insideQuote = False,
+            Parser.localNamespacePrefixedTypesAndConstructors = mempty,
+            Parser.allowImplicitSyntax = False
+          }
+  parsed <- Codebase.runTransaction cb (Parsers.parseFile "toy-provider.u" (Text.unpack toyProviderSrc) penvTx) >>= \case
+    Left err -> error ("toy provider parse failed: " ++ show err)
+    Right uf -> pure uf
+  expanded <- runLiteralExpansionFor (LiteralEnv cb sbRuntime) testBuiltinNames penvIO toyProviderSrc parsed >>= \case
+    Left err -> error ("toy provider expansion failed: " ++ show err)
+    Right uf -> pure uf
+  -- Store the builtin declarations and the IOSource and meta
+  -- definitions the expanded provider references, as
+  -- `builtins.mergeio` does, so typechecking and sandboxed
+  -- evaluation can resolve them from the codebase. The builtin
+  -- declarations must be stored first: IOSource declaration
+  -- components depend on them (for example `Optional`), and the
+  -- codebase buffer only flushes a component once its
+  -- dependencies are in the database.
+  Codebase.runTransaction cb do
+    Codebase.addDefsToCodebase cb
+      (UF.typecheckedUnisonFile
+         (Map.fromList Builtin.builtinDataDecls)
+         (Map.fromList Builtin.builtinEffectDecls)
+         [BuiltinTerms.builtinTermsSrc Intrinsic]
+         mempty)
+    Codebase.addDefsToCodebase cb IOSource.typecheckedFile'
+    Codebase.addDefsToCodebase cb MetaSource.typecheckedFile
+  (mayTf, notes) <- Codebase.runTransaction cb do
+    env <- Typecheck.computeTypecheckingEnvironment (FileParsers.ShouldUseTndr'Yes penvTx) cb [] expanded
+    Result.runResultT (FileParsers.synthesizeFile env expanded)
+  tf <- case mayTf of
+    Just tf -> pure tf
+    Nothing -> error ("toy provider typecheck failed: " ++ show notes)
+  Codebase.runTransaction cb (Codebase.addDefsToCodebase cb tf)
+  case Map.lookup (Var.named "Doc2.toy") (UF.hashTermsId tf) of
+    Just (_, refId, _, _, _) ->
+      pure (Names.addTerm (Name.unsafeParseText "Doc2.toy") (Referent.Ref (Reference.DerivedId refId)) mempty)
+    Nothing -> error "toy provider missing from typechecked file"
 
 trm :: Term.F Symbol () () (ABT.Term (Term.F Symbol () ()) Symbol ()) -> LSPQ.SourceNode ()
 trm = LSPQ.TermNode . ABT.tm

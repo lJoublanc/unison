@@ -71,10 +71,11 @@ spawnLsp ::
   LspFormattingConfig ->
   Codebase IO Symbol Ann ->
   Runtime Symbol ->
+  Runtime Symbol ->
   Signal PP.ProjectPathIds ->
   (Socket.Socket -> IO ()) ->
   IO ()
-spawnLsp lspFormattingConfig codebase runtime signal onSocketBound =
+spawnLsp lspFormattingConfig codebase runtime sandboxedRuntime signal onSocketBound =
   ifEnabled . TCP.withSocketsDo $ do
     shutdownVar <- UnliftIO.newIORef False
     lspPort <- getLspPort
@@ -102,7 +103,7 @@ spawnLsp lspFormattingConfig codebase runtime signal onSocketBound =
             -- different un-saved state for the same file.
             do
               vfsVar <- newMVar emptyVFS
-              void $ runServerWith lspServerLogger lspClientLogger clientInput clientOutput (serverDefinition lspFormattingConfig vfsVar codebase runtime scope signal)
+              void $ runServerWith lspServerLogger lspClientLogger clientInput clientOutput (serverDefinition lspFormattingConfig vfsVar codebase runtime sandboxedRuntime scope signal)
   where
     handleFailure :: UnliftIO.IORef Bool -> String -> IOException -> IO ()
     handleFailure shutdownVar lspPort ioerr = do
@@ -133,16 +134,17 @@ serverDefinition ::
   MVar VFS ->
   Codebase IO Symbol Ann ->
   Runtime Symbol ->
+  Runtime Symbol ->
   Ki.Scope ->
   Signal PP.ProjectPathIds ->
   ServerDefinition Config
-serverDefinition lspFormattingConfig vfsVar codebase runtime scope signal =
+serverDefinition lspFormattingConfig vfsVar codebase runtime sandboxedRuntime scope signal =
   ServerDefinition
     { defaultConfig = defaultLSPConfig,
       configSection = "unison",
       parseConfig = Config.parseConfig,
       onConfigChange = Config.updateConfig,
-      doInitialize = lspDoInitialize vfsVar codebase runtime scope signal,
+      doInitialize = lspDoInitialize vfsVar codebase runtime sandboxedRuntime scope signal,
       staticHandlers = lspStaticHandlers lspFormattingConfig,
       interpretHandler = lspInterpretHandler,
       options = lspOptions
@@ -153,12 +155,13 @@ lspDoInitialize ::
   MVar VFS ->
   Codebase IO Symbol Ann ->
   Runtime Symbol ->
+  Runtime Symbol ->
   Ki.Scope ->
   Signal PP.ProjectPathIds ->
   LanguageContextEnv Config ->
   Msg.TMessage 'Msg.Method_Initialize ->
   IO (Either (Msg.TResponseError 'Msg.Method_Initialize) Env)
-lspDoInitialize vfsVar codebase runtime scope signal lspContext _initMsg = do
+lspDoInitialize vfsVar codebase runtime sandboxedRuntime scope signal lspContext _initMsg = do
   checkedFilesVar <- newTVarIO mempty
   dirtyFilesVar <- newTVarIO mempty
   ppedCacheVar <- newEmptyTMVarIO
@@ -174,6 +177,7 @@ lspDoInitialize vfsVar codebase runtime scope signal lspContext _initMsg = do
             currentNamesCache = atomically $ readTMVar currentNamesCacheVar,
             currentProjectPathCache = atomically $ readTMVar currentPathCacheVar,
             nameSearchCache = atomically $ readTMVar nameSearchCacheVar,
+            sandboxedRuntime,
             ..
           }
   let lspToIO = flip runReaderT lspContext . unLspT . flip runReaderT env . runLspM

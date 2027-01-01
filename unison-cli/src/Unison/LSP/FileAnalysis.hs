@@ -40,6 +40,7 @@ import Language.LSP.Protocol.Types
   )
 import U.Codebase.Sqlite.Queries qualified as Queries
 import Unison.ABT qualified as ABT
+import Unison.Cli.LiteralExpansion (LiteralEnv (..), runLiteralExpansionFor)
 import Unison.Cli.TypeCheck (computeTypecheckingEnvironment, typecheckFileWithGivens)
 import Unison.Cli.UniqueTypeGuidLookup qualified as Cli
 import Unison.Codebase qualified as Codebase
@@ -78,7 +79,9 @@ import Unison.Result (Note)
 import Unison.Result qualified as Result
 import Unison.Symbol (Symbol)
 import Unison.Syntax.HashQualifiedPrime qualified as HQ' (toText)
+import Unison.Syntax.Lexer.Token qualified as LToken
 import Unison.Syntax.Lexer.Unison qualified as L
+import Unison.Syntax.LiteralExpansion (plainErr)
 import Unison.Syntax.Name qualified as Name
 import Unison.Syntax.NameSegment qualified as NameSegment
 import Unison.Syntax.Parser qualified as Parser
@@ -96,6 +99,7 @@ import Unison.Util.Monoid (foldMapM)
 import Unison.Util.Pretty qualified as Pretty
 import Unison.Util.Relation qualified as R1
 import Unison.Var qualified as Var
+import UnliftIO qualified
 import UnliftIO.STM
 import Witherable
 
@@ -133,7 +137,8 @@ checkFileContents fileUri sourceName fileVersion contents = do
             localNamespacePrefixedTypesAndConstructors = mempty,
             allowImplicitSyntax
           }
-  (localBindingInfo, notes, parsedFile, typecheckedFile, pulledIn, renderingError) <- do
+  sbRuntime <- asks sandboxedRuntime
+  (localBindingInfo, notes, parsedFile, typecheckedFile, pulledIn, renderingError, expansionError) <- do
     liftIO do
       parseResult <- Codebase.runTransaction cb (Parsers.parseFile (Text.unpack sourceName) (Text.unpack srcText) parsingEnv)
       -- As at `load`: a definition of the codebase that the file uses, and that uses what the file redefines, is
@@ -145,27 +150,59 @@ checkFileContents fileUri sourceName fileVersion contents = do
               then pulledInDefinitionsWith (\ppe -> mapPrinters Except.except . implicitPrinters (SourceMarks.fromBranch branch) ppe True) cb parseNames parsedFile0
               else pulledInDefinitionsWith (\ppe -> guardedPrinters cb Except.throwE ppe True) cb parseNames parsedFile0
           case pulled of
-            Nothing -> pure (parseResult, Nothing)
+            Nothing -> pure (parseResult, Nothing, srcText)
             Just (names, redefined, source) -> do
               let (srcText', firstLine, lastLine) = insertAboveFold srcText (pulledInHeader redefined <> source)
               liftIO (Codebase.runTransaction cb (Parsers.parseFile (Text.unpack sourceName) (Text.unpack srcText') parsingEnv)) <&> \case
-                Left err | allowImplicitSyntax -> (Left err, Just (names, firstLine, lastLine))
-                Left _ -> (parseResult, Nothing)
-                withPulled -> (withPulled, Just (names, firstLine, lastLine))
-        _ -> pure (parseResult, Nothing)
+                Left err | allowImplicitSyntax -> (Left err, Just (names, firstLine, lastLine), srcText')
+                Left _ -> (parseResult, Nothing, srcText)
+                withPulled -> (withPulled, Just (names, firstLine, lastLine), srcText')
+        _ -> pure (parseResult, Nothing, srcText)
       case prepared of
-        Left err -> pure (mempty, mempty, either (const Nothing) Just parseResult, Nothing, Nothing, Just err)
-        Right (parseResult, pulledIn) ->
-          fmap (\(a, b, c, d) -> (a, b, c, d, pulledIn, Nothing)) $ Codebase.runTransaction cb do
-            case Result.fromParsing parseResult of
-              Result.Result parsingNotes Nothing -> pure (mempty, parsingNotes, Nothing, Nothing)
-              Result.Result _ (Just parsedFile) -> do
+        Left err -> pure (mempty, mempty, either (const Nothing) Just parseResult, Nothing, Nothing, Just err, Nothing)
+        Right (parseResult, pulledIn, finalSrcText) -> do
+          -- Run the same literal-expansion pass as the CLI load path
+          -- (issue #11), in IO outside the typechecking transaction
+          -- below (handler evaluation opens its own transactions).
+          -- The expansion parsing environment mirrors
+          -- `parseAndTypecheckUnisonFile`: segment parses do not mint
+          -- unique type GUIDs. `finalSrcText` is the text the parse
+          -- annotations refer to, including any pulled-in definitions
+          -- inserted above the fold. On failure the unexpanded file
+          -- is typechecked instead, so the rest of the file keeps its
+          -- analysis; the failure is reported as a diagnostic at the
+          -- error's span (see `expansionDiagnostics` below).
+          let (parsedFile0, parsingNotes) = case Result.fromParsing parseResult of
+                Result.Result ns mf -> (mf, ns)
+              expansionPenv =
+                Parser.ParsingEnv
+                  { uniqueNames = parsingEnv.uniqueNames,
+                    uniqueTypeGuid = \_ -> pure Nothing,
+                    names = parsingEnv.names,
+                    maybeNamespace = parsingEnv.maybeNamespace,
+                    insideQuote = parsingEnv.insideQuote,
+                    localNamespacePrefixedTypesAndConstructors = parsingEnv.localNamespacePrefixedTypesAndConstructors,
+                    allowImplicitSyntax = parsingEnv.allowImplicitSyntax
+                  }
+              literalEnv = LiteralEnv cb sbRuntime
+          (fileToTypecheck, expansionError) <- case parsedFile0 of
+            Nothing -> pure (Nothing, Nothing)
+            Just pf0 -> do
+              expanded <- UnliftIO.tryAny (runLiteralExpansionFor literalEnv parseNames expansionPenv finalSrcText pf0)
+              pure case expanded of
+                Left ex -> (Just pf0, Just (plainErr ("literal expansion failed unexpectedly: " <> tShow ex)))
+                Right (Left err) -> (Just pf0, Just err)
+                Right (Right pf1) -> (Just pf1, Nothing)
+          fmap (\(a, b, c, d) -> (a, b, c, d, pulledIn, Nothing, expansionError)) $ Codebase.runTransaction cb do
+            case fileToTypecheck of
+              Nothing -> pure (mempty, parsingNotes, Nothing, Nothing)
+              Just expandedFile -> do
                 checked <-
                   if allowImplicitSyntax
-                    then typecheckFileWithGivens (ShouldUseTndr'Yes parsingEnv) cb ambientAbilities branch parsedFile
+                    then typecheckFileWithGivens (ShouldUseTndr'Yes parsingEnv) cb ambientAbilities branch expandedFile
                     else do
-                      typecheckingEnv <- computeTypecheckingEnvironment (ShouldUseTndr'Yes parsingEnv) cb ambientAbilities parsedFile
-                      pure (FileParsers.synthesizeFile typecheckingEnv parsedFile)
+                      typecheckingEnv <- computeTypecheckingEnvironment (ShouldUseTndr'Yes parsingEnv) cb ambientAbilities expandedFile
+                      pure (FileParsers.synthesizeFile typecheckingEnv expandedFile)
                 let Result.Result typecheckingNotes maybeTypecheckedFile = checked
 
                 symbolInfo <-
@@ -194,7 +231,7 @@ checkFileContents fileUri sourceName fileVersion contents = do
                                 ((annToInterval loc) & foldMap \interval -> (IM.singleton interval (typ, definitionSite)))
                               _ -> mempty
                           _ -> mempty
-                pure (localBindingInfo, typecheckingNotes, Just parsedFile, maybeTypecheckedFile)
+                pure (localBindingInfo, typecheckingNotes, parsedFile0, maybeTypecheckedFile)
 
   filePPED <- ppedForFileHelper parsedFile typecheckedFile
   (errDiagnostics0, codeActions) <- analyseFile fileUri srcText filePPED notes
@@ -217,7 +254,26 @@ checkFileContents fileUri sourceName fileVersion contents = do
           line = fromIntegral (d ^. range . LSPTypes.start . LSPTypes.line) + 1
       renderingDiagnostics =
         [mkDiagnostic fileUri (Range (Position 0 0) (Position 0 0)) DiagnosticSeverity_Error [] (SourceFilePrinter.describeError err) [] | err <- maybeToList renderingError]
-      errDiagnostics = renderingDiagnostics <> (relocate <$> errDiagnostics0)
+      -- Expansion failures surface at the error token's span, which
+      -- the expansion pass stamps with the form span, or precisely
+      -- with the segment span for segment-attributed errors;
+      -- unstamped errors land at the start of the file.
+      expansionRangeOf (LToken.Token _ s e) = Range (Cv.uToLspPos s) (Cv.uToLspPos e)
+      expansionDiagnostics = case expansionError of
+        Nothing -> []
+        Just err@(LToken.Token msg _ _) ->
+          [mkDiagnostic fileUri (expansionRangeOf err) DiagnosticSeverity_Error [] ("Literal expansion failed: " <> msg) []]
+      -- The unexpanded file was typechecked as a fallback, so a
+      -- failed form can also produce typechecking diagnostics about
+      -- its sentinel (for example an unknown `literal.form`).
+      -- Suppress diagnostics overlapping the failed form's span;
+      -- diagnostics elsewhere in the file are unaffected.
+      posKey p = (p ^. LSPTypes.line, p ^. LSPTypes.character)
+      rangesOverlap (Range s1 e1) (Range s2 e2) = posKey s1 <= posKey e2 && posKey s2 <= posKey e1
+      unsuppressedDiagnostics = case expansionError of
+        Nothing -> errDiagnostics0
+        Just err -> [d | d <- errDiagnostics0, not (rangesOverlap (d ^. range) (expansionRangeOf err))]
+      errDiagnostics = renderingDiagnostics <> (relocate <$> (expansionDiagnostics <> unsuppressedDiagnostics))
   let codeActionRanges =
         codeActions
           & foldMap (\(RangedCodeAction {_codeActionRanges, _codeAction}) -> (,_codeAction) <$> _codeActionRanges)

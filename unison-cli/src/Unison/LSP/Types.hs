@@ -81,6 +81,11 @@ data Env = Env
     currentProjectPathCache :: IO PP.ProjectPath,
     vfsVar :: MVar VFS,
     runtime :: Runtime Symbol,
+    -- | The sandboxed runtime, used to evaluate literal-expansion
+    -- handlers during file analysis (the CLI load path evaluates
+    -- them sandboxed too; editor buffers must not get the
+    -- unsandboxed runtime).
+    sandboxedRuntime :: Runtime Symbol,
     -- The information we have for each file.
     -- The MVar is filled when analysis finishes, and is emptied whenever
     -- the file has changed (until it's checked again)

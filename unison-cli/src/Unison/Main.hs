@@ -368,7 +368,7 @@ main version = do
               -- Windows when we move to GHC 9.*
               -- https://gitlab.haskell.org/ghc/ghc/-/merge_requests/1224
               lspServerSock <- UnliftIO.newEmptyMVar
-              void . Ki.fork scope $ LSP.spawnLsp lspFormattingConfig theCodebase runtime changeSignal (putMVar lspServerSock)
+              void . Ki.fork scope $ LSP.spawnLsp lspFormattingConfig theCodebase runtime sbRuntime changeSignal (putMVar lspServerSock)
               let isTest = False
               let ucmVersion = Version.gitDescribeWithDate version
               let credMan = AuthN.globalCredentialManager

@@ -3,7 +3,10 @@
 -- evaluates handler terms with the sandboxed runtime, and decodes
 -- their proto-expansion results.
 module Unison.Cli.LiteralExpansion
-  ( runLiteralExpansion,
+  ( LiteralEnv (..),
+    literalEnvForCli,
+    runLiteralExpansion,
+    runLiteralExpansionFor,
     runLiteralFormat,
     runLiteralPatternFormat,
     scanTypedHandlerFor,
@@ -44,6 +47,7 @@ import Unison.Reference (Reference)
 import Unison.Reference qualified as Reference
 import Unison.Referent (Referent)
 import Unison.Referent qualified as Referent
+import Unison.Runtime (Runtime)
 import Unison.Runtime.Interface qualified as RuntimeInterface
 import Unison.Runtime.IOSource qualified as IOI
 import Unison.Runtime.MetaSource qualified as MetaSource
@@ -64,6 +68,23 @@ import Unison.Util.Pretty qualified as Pretty
 import Unison.Util.Relation qualified as Relation
 import Unison.Var qualified as Var
 
+-- | The slice of the hosting environment that literal expansion
+-- and formatting need: the codebase (handler and type lookups,
+-- and the code lookup for sandboxed evaluation) and the sandboxed
+-- runtime. The CLI load path projects its full environment to
+-- this record ('literalEnvForCli'); the LSP file-analysis path
+-- constructs it directly from its own environment, so both paths
+-- run the same expansion pass (issue #11).
+data LiteralEnv = LiteralEnv
+  { leCodebase :: Codebase.Codebase IO Symbol Ann,
+    leSandboxedRuntime :: Runtime Symbol
+  }
+
+-- | Project a CLI environment to the environment literal
+-- expansion needs.
+literalEnvForCli :: Env -> LiteralEnv
+literalEnvForCli env = LiteralEnv env.codebase env.sandboxedRuntime
+
 runLiteralExpansion ::
   Env ->
   Names ->
@@ -71,7 +92,19 @@ runLiteralExpansion ::
   Text ->
   UnisonFile Symbol Ann ->
   IO (Either ExpansionError (UnisonFile Symbol Ann))
-runLiteralExpansion env names penv source uf = do
+runLiteralExpansion env = runLiteralExpansionFor (literalEnvForCli env)
+
+-- | Run literal expansion for a file against an explicit
+-- 'LiteralEnv': the shared entry point for the CLI load path and
+-- the LSP file-analysis path.
+runLiteralExpansionFor ::
+  LiteralEnv ->
+  Names ->
+  Parser.ParsingEnv IO ->
+  Text ->
+  UnisonFile Symbol Ann ->
+  IO (Either ExpansionError (UnisonFile Symbol Ann))
+runLiteralExpansionFor lenv names penv source uf = do
   typedHandlerCache <- newIORef Map.empty
   let executor :: Executor Symbol
       executor =
@@ -80,26 +113,26 @@ runLiteralExpansion env names penv source uf = do
               ExpressionSort -> runExpansionExpression ann headName body
               PatternSort -> runExpansionPattern ann headName body
           , runTypedExpansion = \ann sort expectedTy body ->
-              runTypedExpansionFor env names uf typedHandlerCache ann sort expectedTy body
-          , runTermType = lookupNameType env names uf
+              runTypedExpansionFor lenv names uf typedHandlerCache ann sort expectedTy body
+          , runTermType = lookupNameType lenv names uf
           , runRefType = \r -> do
-              mty <- Codebase.runTransaction env.codebase (Codebase.getTypeOfTerm env.codebase r)
+              mty <- Codebase.runTransaction lenv.leCodebase (Codebase.getTypeOfTerm lenv.leCodebase r)
               pure (ABT.amap (const ()) <$> mty)
-          , runCtorType = lookupCtorType env
-          , runFormat = runFormatForHandler env
-          , runParseBody = runParseBodyForHandler env
+          , runCtorType = lookupCtorType lenv
+          , runFormat = runFormatForHandler lenv
+          , runParseBody = runParseBodyForHandler lenv
           }
   expandLiteralsInFile penv executor source uf
   where
     runExpansionExpression ann headName body = do
-      isUnison <- routesUnisonTemplate env names uf headName
+      isUnison <- routesUnisonTemplate lenv names uf headName
       if isUnison
         then do
           result <- desugarUnisonBody penv ann ("$" <> headName <> "{{...}}") body
           pure (UnisonTemplate <$> result)
         else pure (Left (explicitHeadError headName))
     runExpansionPattern ann headName body = do
-      isUnison <- routesUnisonTemplate env names uf headName
+      isUnison <- routesUnisonTemplate lenv names uf headName
       if isUnison
         then do
           result <- desugarUnisonBodyPattern penv ann ("$" <> headName <> "{{...}}") body
@@ -108,7 +141,7 @@ runLiteralExpansion env names penv source uf = do
             Right tm -> do
               evaluated <- case resolveFreeVars (Names.shadowing (UFNames.toNames uf) names) tm of
                 Left err -> pure (Left err)
-                Right tm' -> evaluatePlainTerm env tm'
+                Right tm' -> evaluatePlainTerm lenv tm'
               pure $ case evaluated of
                 Left err -> Left err
                 Right valTerm -> case decodePatternFromTerm valTerm of
@@ -124,8 +157,8 @@ runLiteralExpansion env names penv source uf = do
 -- @@unison@ handler definition, or to a simple alias of it (a
 -- same-file definition whose body is the builtin, or a codebase
 -- definition whose term is a reference to it).
-routesUnisonTemplate :: Env -> Names -> UnisonFile Symbol Ann -> Text -> IO Bool
-routesUnisonTemplate env names uf headName
+routesUnisonTemplate :: LiteralEnv -> Names -> UnisonFile Symbol Ann -> Text -> IO Bool
+routesUnisonTemplate lenv names uf headName
   | fileAlias = pure True
   | otherwise = case resolvedRef of
       Nothing -> pure False
@@ -133,7 +166,7 @@ routesUnisonTemplate env names uf headName
         | r == Reference.Builtin "unison" -> pure True
         | otherwise -> case r of
             Reference.DerivedId rid -> do
-              mTerm <- Codebase.runTransaction env.codebase (Codebase.getTerm env.codebase rid)
+              mTerm <- Codebase.runTransaction lenv.leCodebase (Codebase.getTerm lenv.leCodebase rid)
               pure case mTerm of
                 Just tm -> isUnisonRefTerm tm
                 Nothing -> False
@@ -189,8 +222,8 @@ typeLeafName shadowed r = case [lastSegmentText n | (n, r2) <- Relation.toList s
     Reference.Builtin s -> Just (last (Text.splitOn "." s))
     _ -> Nothing
 
-lookupNameType :: Env -> Names -> UnisonFile Symbol Ann -> Text -> IO (Maybe (Type Symbol ()))
-lookupNameType env names uf nameText = case SyntaxName.parseText nameText of
+lookupNameType :: LiteralEnv -> Names -> UnisonFile Symbol Ann -> Text -> IO (Maybe (Type Symbol ()))
+lookupNameType lenv names uf nameText = case SyntaxName.parseText nameText of
   Nothing -> pure Nothing
   Just parsedName -> do
     let refs = NamesWithHistory.lookupHQTerm NamesWithHistory.IncludeSuffixes (HQ.NameOnly parsedName) (shadowedNamesOf names uf)
@@ -198,28 +231,28 @@ lookupNameType env names uf nameText = case SyntaxName.parseText nameText of
       then pure Nothing
       else case Set.findMin refs of
         Referent.Ref r -> do
-          mty <- Codebase.runTransaction env.codebase (Codebase.getTypeOfTerm env.codebase r)
+          mty <- Codebase.runTransaction lenv.leCodebase (Codebase.getTypeOfTerm lenv.leCodebase r)
           pure (ABT.amap (const ()) <$> mty)
-        Referent.Con cr _ -> lookupCtorType env cr
+        Referent.Con cr _ -> lookupCtorType lenv cr
 
-lookupCtorType :: Env -> GConstructorReference Reference -> IO (Maybe (Type Symbol ()))
-lookupCtorType env (GConstructorReference.ConstructorReference r cid) = case r of
+lookupCtorType :: LiteralEnv -> GConstructorReference Reference -> IO (Maybe (Type Symbol ()))
+lookupCtorType lenv (GConstructorReference.ConstructorReference r cid) = case r of
   Reference.DerivedId rid -> do
-    mdecl <- Codebase.runTransaction env.codebase (Codebase.getTypeDeclaration env.codebase rid)
+    mdecl <- Codebase.runTransaction lenv.leCodebase (Codebase.getTypeDeclaration lenv.leCodebase rid)
     pure $ case mdecl of
       Nothing -> Nothing
       Just decl -> ABT.amap (const ()) <$> DDecl.typeOfConstructor (either DDecl.toDataDecl id decl) cid
   _ -> pure Nothing
 
-runTypedExpansionFor :: Env -> Names -> UnisonFile Symbol Ann -> IORef (Map.Map Text (Either ExpansionError (Maybe (Reference, Type Symbol ())))) -> Ann -> ExpansionSort -> Type Symbol Ann -> Text -> IO (Either ExpansionError (Maybe (ExpansionResult Symbol)))
-runTypedExpansionFor env names uf cache _ann sort expectedTyAnn body = do
+runTypedExpansionFor :: LiteralEnv -> Names -> UnisonFile Symbol Ann -> IORef (Map.Map Text (Either ExpansionError (Maybe (Reference, Type Symbol ())))) -> Ann -> ExpansionSort -> Type Symbol Ann -> Text -> IO (Either ExpansionError (Maybe (ExpansionResult Symbol)))
+runTypedExpansionFor lenv names uf cache _ann sort expectedTyAnn body = do
   let expectedTy = ABT.amap (const ()) expectedTyAnn
       key = Text.pack (show expectedTy)
   cached <- readIORef cache
   found <- case Map.lookup key cached of
     Just r -> pure r
     Nothing -> do
-      r <- scanTypedHandler env names uf expectedTy
+      r <- scanTypedHandler lenv names uf expectedTy
       writeIORef cache (Map.insert key r cached)
       pure r
   case found of
@@ -227,16 +260,16 @@ runTypedExpansionFor env names uf cache _ann sort expectedTyAnn body = do
     Right Nothing -> pure (Right Nothing)
     Right (Just (handlerRef, declaredTy)) -> case sort of
       ExpressionSort -> do
-        result <- evaluateHandler env handlerRef declaredTy body
+        result <- evaluateHandler lenv handlerRef declaredTy body
         pure ((\(proto, ty') -> Just (ProtoExpansion handlerRef proto ty')) <$> result)
       PatternSort -> do
-        result <- evaluateLiteralRequest env handlerRef (fromIntegral MetaSource.literalParsePatternId) (Term.text () body)
+        result <- evaluateLiteralRequest lenv handlerRef (fromIntegral MetaSource.literalParsePatternId) (Term.text () body)
         pure $ case result >>= decodePatternFromTerm of
           Left err -> Left err
           Right protoPat -> Right (Just (ProtoPatternExpansion handlerRef protoPat))
 
-scanTypedHandler :: Env -> Names -> UnisonFile Symbol Ann -> Type Symbol () -> IO (Either ExpansionError (Maybe (Reference, Type Symbol ())))
-scanTypedHandler env names uf = scanTypedHandlerFor env (shadowedNamesOf names uf)
+scanTypedHandler :: LiteralEnv -> Names -> UnisonFile Symbol Ann -> Type Symbol () -> IO (Either ExpansionError (Maybe (Reference, Type Symbol ())))
+scanTypedHandler lenv names uf = scanTypedHandlerForLiteralEnv lenv (shadowedNamesOf names uf)
 
 -- | The candidate scan behind 'scanTypedHandler', against an
 -- explicit names snapshot with no file-local shadowing. Exported
@@ -246,7 +279,10 @@ scanTypedHandler env names uf = scanTypedHandlerFor env (shadowedNamesOf names u
 -- provider whose @formatExpression@ should print unmarked
 -- Doc2-shaped terms.
 scanTypedHandlerFor :: Env -> Names -> Type Symbol () -> IO (Either ExpansionError (Maybe (Reference, Type Symbol ())))
-scanTypedHandlerFor env names expectedTy = case typeHeadRef expectedTy of
+scanTypedHandlerFor env = scanTypedHandlerForLiteralEnv (literalEnvForCli env)
+
+scanTypedHandlerForLiteralEnv :: LiteralEnv -> Names -> Type Symbol () -> IO (Either ExpansionError (Maybe (Reference, Type Symbol ())))
+scanTypedHandlerForLiteralEnv lenv names expectedTy = case typeHeadRef expectedTy of
   Nothing -> pure (Right Nothing)
   Just href -> case typeLeafName names href of
     Nothing -> pure (Right Nothing)
@@ -263,7 +299,7 @@ scanTypedHandlerFor env names expectedTy = case typeHeadRef expectedTy of
           where
             renderName n = Text.intercalate "." (NameSegment.toUnescapedText <$> toList (Name.segments n))
             checkCandidate (ref, ns) = do
-              mty <- Codebase.runTransaction env.codebase (Codebase.getTypeOfTerm env.codebase ref)
+              mty <- Codebase.runTransaction lenv.leCodebase (Codebase.getTypeOfTerm lenv.leCodebase ref)
               pure $ case mty of
                 Nothing -> Nothing
                 Just ty -> case declaredResultType ty of
@@ -336,9 +372,9 @@ declaredResultType ty = go ty
         | r == MetaSource.literalAbilityRef -> Just resultTy
       _ -> findLiteralResultType rest
 
-evaluateHandler :: Env -> Reference -> Type Symbol () -> Text -> IO (Either ExpansionError (ProtoTerm Symbol (), Type Symbol ()))
-evaluateHandler env termRef declaredTy body = do
-  result <- evaluateLiteralRequest env termRef (fromIntegral MetaSource.literalParseExpressionId) (Term.text () body)
+evaluateHandler :: LiteralEnv -> Reference -> Type Symbol () -> Text -> IO (Either ExpansionError (ProtoTerm Symbol (), Type Symbol ()))
+evaluateHandler lenv termRef declaredTy body = do
+  result <- evaluateLiteralRequest lenv termRef (fromIntegral MetaSource.literalParseExpressionId) (Term.text () body)
   pure $ case result >>= decodeProtoFromTerm of
     Left err -> Left err
     Right proto -> Right (proto, declaredTy)
@@ -360,10 +396,10 @@ literalEvalTimeoutMicros = 10000000
 -- 'literalEvalTimeoutMicros', returning the decompiled result
 -- term or a failure message. Timeout surfaces as an ordinary
 -- failure so expansion reports it at the literal form.
-boundedEvaluate :: Env -> Term Symbol () -> IO (Either ExpansionError (Term Symbol ()))
-boundedEvaluate env tm = do
-  let codeLookup = const () <$> Exec.codebaseToCodeLookup env.codebase
-      action = Runtime.evaluateTerm codeLookup PPE.empty NoProf env.sandboxedRuntime tm
+boundedEvaluate :: LiteralEnv -> Term Symbol () -> IO (Either ExpansionError (Term Symbol ()))
+boundedEvaluate lenv tm = do
+  let codeLookup = const () <$> Exec.codebaseToCodeLookup lenv.leCodebase
+      action = Runtime.evaluateTerm codeLookup PPE.empty NoProf lenv.leSandboxedRuntime tm
       timer = threadDelay literalEvalTimeoutMicros
   raced <- race timer action
   case raced of
@@ -375,21 +411,21 @@ boundedEvaluate env tm = do
 
 -- | Evaluate `handle handler (request Literal.<ctor> arg)` with
 -- the sandboxed runtime, returning the decompiled result term.
-evaluateLiteralRequest :: Env -> Reference -> Word64 -> Term Symbol () -> IO (Either ExpansionError (Term Symbol ()))
-evaluateLiteralRequest env termRef ctorIx argTerm = do
+evaluateLiteralRequest :: LiteralEnv -> Reference -> Word64 -> Term Symbol () -> IO (Either ExpansionError (Term Symbol ()))
+evaluateLiteralRequest lenv termRef ctorIx argTerm = do
   let requestTerm =
         Term.app ()
           (Term.request () (GConstructorReference.ConstructorReference MetaSource.literalAbilityRef ctorIx))
           argTerm
       appTerm = Term.handle () (Term.ref () termRef) requestTerm
-  boundedEvaluate env appTerm
+  boundedEvaluate lenv appTerm
 
 -- | Evaluate a plain provider/code term with the sandboxed
 -- runtime, returning the decompiled result term (used for
 -- @$unison@ pattern templates, which compute a @meta.Pattern@
 -- value, stage 3 Q71).
-evaluatePlainTerm :: Env -> Term Symbol Ann -> IO (Either ExpansionError (Term Symbol ()))
-evaluatePlainTerm env tm = boundedEvaluate env (Term.amap (const ()) tm)
+evaluatePlainTerm :: LiteralEnv -> Term Symbol Ann -> IO (Either ExpansionError (Term Symbol ()))
+evaluatePlainTerm lenv tm = boundedEvaluate lenv (Term.amap (const ()) tm)
 
 -- | Run a handler's @formatExpression@ (constructor 2) on a final
 -- expansion, encoding the expansion as a @meta.Term meta.TermF@
@@ -397,31 +433,31 @@ evaluatePlainTerm env tm = boundedEvaluate env (Term.amap (const ()) tm)
 -- Also used at print time to recompute literal bodies (Q61).
 -- With a pattern argument, runs @formatPattern@ (constructor 3).
 runLiteralFormat :: Env -> Reference -> Term Symbol Ann -> IO (Either ExpansionError (Pretty.Pretty Text))
-runLiteralFormat env ref tm = runFormatForHandler env ref (Left tm)
+runLiteralFormat env ref tm = runFormatForHandler (literalEnvForCli env) ref (Left tm)
 
 runLiteralPatternFormat :: Env -> Reference -> Pattern Ann -> [Symbol] -> IO (Either ExpansionError (Pretty.Pretty Text))
-runLiteralPatternFormat env ref pat names = runFormatForHandler env ref (Right (pat, names))
+runLiteralPatternFormat env ref pat names = runFormatForHandler (literalEnvForCli env) ref (Right (pat, names))
 
-runFormatForHandler :: Env -> Reference -> Either (Term Symbol Ann) (Pattern Ann, [Symbol]) -> IO (Either ExpansionError (Pretty.Pretty Text))
-runFormatForHandler env handlerRef finalExpansion = case finalExpansion of
+runFormatForHandler :: LiteralEnv -> Reference -> Either (Term Symbol Ann) (Pattern Ann, [Symbol]) -> IO (Either ExpansionError (Pretty.Pretty Text))
+runFormatForHandler lenv handlerRef finalExpansion = case finalExpansion of
   Left finalTerm -> case encodeMetaTermValue (Term.amap (const ()) finalTerm) of
     Left err -> pure (Left err)
     Right argTerm -> do
-      result <- evaluateLiteralRequest env handlerRef (fromIntegral MetaSource.literalFormatExpressionId) argTerm
+      result <- evaluateLiteralRequest lenv handlerRef (fromIntegral MetaSource.literalFormatExpressionId) argTerm
       pure (result >>= decodePrettyTextFromTerm)
   Right (finalPat, binderNames) -> case encodeMetaPatternWithNames (map Var.name binderNames) (fmap (const ()) finalPat) of
     Left err -> pure (Left err)
     Right (_names', argTerm) -> do
-      result <- evaluateLiteralRequest env handlerRef (fromIntegral MetaSource.literalFormatPatternId) argTerm
+      result <- evaluateLiteralRequest lenv handlerRef (fromIntegral MetaSource.literalFormatPatternId) argTerm
       pure (result >>= decodePrettyTextFromTerm)
 
-runParseBodyForHandler :: Env -> Reference -> ExpansionSort -> Text -> IO (Either ExpansionError (Either (ProtoTerm Symbol ()) (ProtoPat Symbol ())))
-runParseBodyForHandler env handlerRef sort body = case sort of
+runParseBodyForHandler :: LiteralEnv -> Reference -> ExpansionSort -> Text -> IO (Either ExpansionError (Either (ProtoTerm Symbol ()) (ProtoPat Symbol ())))
+runParseBodyForHandler lenv handlerRef sort body = case sort of
   ExpressionSort -> do
-    result <- evaluateLiteralRequest env handlerRef (fromIntegral MetaSource.literalParseExpressionId) (Term.text () body)
+    result <- evaluateLiteralRequest lenv handlerRef (fromIntegral MetaSource.literalParseExpressionId) (Term.text () body)
     pure (Left <$> (result >>= decodeProtoFromTerm))
   PatternSort -> do
-    result <- evaluateLiteralRequest env handlerRef (fromIntegral MetaSource.literalParsePatternId) (Term.text () body)
+    result <- evaluateLiteralRequest lenv handlerRef (fromIntegral MetaSource.literalParsePatternId) (Term.text () body)
     pure (Right <$> (result >>= decodePatternFromTerm))
 
 -- | Decode a mandatory @Pretty Text@ result (issue #13) from a
